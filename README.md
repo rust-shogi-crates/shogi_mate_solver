@@ -1,15 +1,27 @@
 # mate_solver
 
-mate_solver ==> 詰将棋を解く (SFEN 文字列を標準入力から 1 行で与える)
+mate_solver ==> 詰将棋を解く (SFEN 文字列を標準入力から 1 行、または `--sfen=<SFEN>` で与える)
 -  `--verbose` ==> 詳細な情報 (探索ノード数・実行時間など) を出力
+-  `--stats` ==> 探索終了時に調べた局面数を標準エラーへ出力（DF-PN/eval 別の内訳も表示）。外部engine指定時は使えない
 -  `--output=json` ==> 今風に JSON で出力
 -  `--move-format=traditional|official|kif|usi|csa` ==> 手の表示方法を変える
--  `--move-ordering=current|fixture|nnue-fixture` ==> 手の順序付け方式を選ぶ
+-  `--move-ordering=current|fixture|nnue-fixture|nnue-model` ==> 手の順序付け方式を選ぶ。`nnue-model` では `--nnue-model=<path>` でモデルを指定する
+-  `--max-positions=<n>` ==> 1問のsolver実行全体で調べる局面数の上限。上限に達して解が確定しなければエラー終了する。外部engine指定時は使えない
+-  `--sfen=<SFEN>` ==> 探索する局面を指定する。省略時は標準入力から読む
 
 実行例
 ```
 cargo run --bin mate_solver -- --verbose <<<"5kgnl/9/4+B1pp1/8p/9/9/9/9/9 b 2S2rb3g2s3n3l15p 1"
 ```
+
+学習済みモデルを使う場合は、モデルをworktree内に置いて明示的に指定する。
+
+```sh
+cargo run --release -p shogi_mate_solver -- --move-ordering=nnue-model --nnue-model=nnue_training/work/nnue-model.nnue <<<"5kgnl/9/4+B1pp1/8p/9/9/9/9/9 b 2S2rb3g2s3n3l15p 1"
+cargo run --release -p shogi_mate_solver -- --max-positions=10000 <<<"5kgnl/9/4+B1pp1/8p/9/9/9/9/9 b 2S2rb3g2s3n3l15p 1"
+```
+
+WASMなどのlibrary利用では、fetchしたモデルをCLIのファイルパスではなく、公開APIへ直接渡す。UTF-8のモデル文字列には`mate_solver::search_with_model`、`.nnue`のbytesには`mate_solver::search_with_model_bytes`を使う。どちらも`NnueScorer::from_model`でモデルを検証し、読み込み失敗を`Result`で返す。既存の`mate_solver::search`はデフォルトのmove orderingを使う。
 
 # to_sfen
 to_sfen problem.kif ==> KIF ファイルを sfen に出力
@@ -34,12 +46,17 @@ benchmark_harness は JSONL の局面リストを読み、df-pn と eval の結�
 - `id` は省略可。省略時は `<path>:<line>` を使う。
 - `expected` は `mate` または `nomate`。`--strict` では必須。
 - `expected_plies` は詰み手数を確認したい場合だけ指定する。
+- `--max-positions=<n>` はevaluatorごとの探索上限（evalは事前のDF-PNとeval探索を合算）。上限到達時は `resolution: "limit_reached"`、`correct: null` になる。
 
 実行例:
 ```
 cargo run --release -p benchmark_harness -- run --strict --revision=current benchmark/issue13-ci.jsonl
 cargo run --release -p benchmark_harness -- run --strict --revision=current benchmark/issue16-ordering.jsonl
+cargo run --release -p benchmark_harness -- run --strict --max-positions=10000 --revision=current benchmark/issue16-ordering.jsonl
 ```
+
+学習済みモデルの比較では、`--move-ordering=nnue-model` と
+`--nnue-model=<path>` を両方指定する。
 
 `run` の結果には、手の順序付けを評価するためのフィールドを含む:
 
@@ -64,6 +81,57 @@ cargo run -p benchmark_harness -- compare --base benchmark-base.jsonl --current 
 
 エラーも同じ JSONL ストリームに出力される。CI では標準出力を `benchmark-base.jsonl`, `benchmark-current.jsonl`, `benchmark-comparison.jsonl` にリダイレクトし、`benchmark-report.html` と一緒に artifacts として保存する。
 
+### DF-PNの分類をまたぐNNUE順序付け
+
+`--move-ordering=nnue-model` は、DF-PNの通常移動・駒打ち種類の優先順位を外し、子局面のNNUEスコアで候補全体を並べる。攻め方は高い順、守り方は低い順。同点は入力順を維持する。デフォルトの `current` は変更しない。
+
+最短手順探索側の置換表の優先順位は従来どおり。最短手順探索から呼ばれるDF-PNには新方式が適用される。モデル形式や重みは変わらず、再学習は不要。
+
+```bash
+cargo run --release --locked -p benchmark_harness -- run \
+  --move-ordering=nnue-model \
+  --nnue-model=nnue-trained.nnue \
+  --max-positions=20000 benchmark/issue16-ordering.jsonl
+```
+
+### NNUE順位と生成順の補間（実験用）
+
+`mate_solver` と `benchmark_harness run` の `--move-ordering=nnue-model` に
+`--nnue-ordering-strength=0..100` を追加できる。省略時は100で、従来のNNUE順と同じ。
+0はNNUEで並べ替えず合法手の生成順を維持する。これは通常移動・駒打ちの分類を優先する
+`--move-ordering=current` とは異なる。0でもモデル指定は必要だが、候補のNNUE採点は省略する。
+
+中間値は、`(100 - strength) × 生成順の順位 + strength × NNUE順位` が小さい順。
+同点は生成順を維持する。NNUE順位は攻め方・守り方に応じた向きで計算するため、
+モデルのスコアの尺度には依存しない。evalでは置換表の優先順位を保ち、同じ優先度の候補内で補間する。
+
+```sh
+./target/release/benchmark_harness run \
+  --move-ordering=nnue-model --nnue-model="$MODEL" \
+  --nnue-ordering-strength=25 --max-positions=20000 "$POSITIONS"
+```
+
+補間率の比較には、既存の `prepare_siblings` で生成した兄弟局面JSONLを使う。
+`compare_rank_prior.rb` は元局面・正規化済み特徴量の連結成分で検証と最終テストを分け、
+詰み・不詰みを半数ずつ選ぶ。親の詰みは既知の詰む子から、不詰みは全合法候補が確定して不詰みの場合だけ採用する。
+
+```sh
+ruby nnue_training/compare_rank_prior.rb "$GROUPS" "$MODEL" "$NEW_RESULT_DIR"
+```
+
+検証256局面で生成順の基準と5・10・25・50・75・100を測る。両探索の誤答数・制限到達数を優先し、
+DF-PNとevalの基準に対する探索数比の最大値、比の合計、率、モデルIDの順で選ぶ。
+その後、選択条件・生成順・選択モデルの100を最終テスト512局面で各5回比較する。
+第2引数にフォルダを渡すと、その下の `**/checkpoints/epoch*.nnue` を候補にできる。再学習はしない。
+結果、コマンド、分割検査、SHA-384、実行時のバイナリ・モデル・スクリプトを結果フォルダに保存する。
+生成する元データはモデルの学習データとも分けること。このスクリプト単体では学習データとの重複を確認しない。
+
 # nnue_training
 
 詳細は [`nnue_training/README.md`](nnue_training/README.md) を参照。
+
+### 応手数を優先する手順序（実験用）
+
+`--move-ordering=nnue-model` に `--nnue-reply-count-prior` を加えると、候補を指した後の合法応手数が少ない手を優先し、同数の候補をNNUEで並べる。攻撃側の候補には玉方の合法応手数、守備側の候補には攻め方の王手数を使う。evalの置換表による優先順位は維持する。`--nnue-ordering-strength=0` を併用すればNNUEを計算せず、応手数が同じなら生成順にする。候補が1手なら手順序評価を省略する。
+
+`compare_rank_prior.rb` の末尾に `reply-count` を付けるとこの方式を比較する。生成順の基準は応手数優先も無効にし、候補側は0も含めて比較する。追加の手生成が必要なので、探索局面数の減少だけで高速化と判断せず、時間も確認する。通常のデフォルトは変更しない。
