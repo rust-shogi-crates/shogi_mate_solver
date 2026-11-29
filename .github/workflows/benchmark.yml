@@ -28,7 +28,12 @@ jobs:
           mkdir -p benchmark-output
           cargo run --release --locked -p benchmark_harness -- run --strict --move-ordering=nnue-model --nnue-model=nnue_training/models/nnue-trained.nnue --revision=current benchmark/issue13-ci.jsonl benchmark/issue16-ordering.jsonl > benchmark-output/benchmark-current.jsonl
           git worktree add /tmp/shogi-mate-solver-base origin/${BENCHMARK_BASE_REF}
-          cargo run --release --locked --manifest-path /tmp/shogi-mate-solver-base/Cargo.toml -p benchmark_harness -- run --strict --move-ordering=nnue-fixture --revision=base /tmp/shogi-mate-solver-base/benchmark/issue13-ci.jsonl > benchmark-output/benchmark-base.jsonl
+          base_ordering=(--move-ordering=nnue-fixture)
+          # The pre-NNUE base has no bundled model; after rollout use each revision's model.
+          if [[ -f /tmp/shogi-mate-solver-base/nnue_training/models/nnue-trained.nnue ]]; then
+            base_ordering=(--move-ordering=nnue-model --nnue-model=/tmp/shogi-mate-solver-base/nnue_training/models/nnue-trained.nnue)
+          fi
+          cargo run --release --locked --manifest-path /tmp/shogi-mate-solver-base/Cargo.toml -p benchmark_harness -- run --strict "${base_ordering[@]}" --revision=base /tmp/shogi-mate-solver-base/benchmark/issue13-ci.jsonl > benchmark-output/benchmark-base.jsonl
           cargo run --release --locked -p benchmark_harness -- compare --base benchmark-output/benchmark-base.jsonl --current benchmark-output/benchmark-current.jsonl --html benchmark-output/benchmark-report.html > benchmark-output/benchmark-comparison.jsonl
       - uses: actions/upload-artifact@v7
         if: always()
