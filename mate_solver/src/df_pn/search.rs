@@ -221,11 +221,13 @@ pub fn mid_with_options_and_stats(
         panic!();
     }
     let (phi, delta) = look_up_hash(dfpn_tbl, position.zobrist_hash());
-    if verbose && (phi_now <= phi || delta_now <= delta) {
-        eprintln!(
-            "cut  : {:?} {} {} (hash = {} {})",
-            ctx, phi_now, delta_now, phi, delta
-        );
+    if phi_now <= phi || delta_now <= delta {
+        if verbose {
+            eprintln!(
+                "cut  : {:?} {} {} (hash = {} {})",
+                ctx, phi_now, delta_now, phi, delta
+            );
+        }
         return (phi, delta);
     }
     if verbose && ctx.seq.len() <= 3 {
@@ -467,6 +469,51 @@ mod tests {
         let result = df_pn(&mut dfpn_tbl, &tmp, false);
         // 不詰
         assert_eq!(result, (u32::MAX, 0));
+    }
+
+    #[test]
+    fn transposition_cutoff_does_not_depend_on_verbose() {
+        let position = PartialPosition::from_usi("sfen 7kl/9/6G1p/9/9/9/9/9/9 b S 1").unwrap();
+        let wrapped = PositionWrapper::new(position);
+        for verbose in [false, true] {
+            for thresholds in [(7, 20), (20, 9)] {
+                for node_kind in [NodeKind::Or, NodeKind::And] {
+                    let mut table = DfPnTable::new(1 << 12);
+                    table.insert(wrapped.zobrist_hash(), (7, 9));
+                    let mut stats = SearchStats::default();
+                    let result = mid_with_options_and_stats(
+                        &mut table,
+                        &wrapped,
+                        thresholds,
+                        node_kind,
+                        true,
+                        &mut SearchCtx::default(),
+                        verbose,
+                        &mut stats,
+                        &MoveOrderingOptions::default(),
+                    );
+                    assert_eq!(result, (7, 9));
+                    assert_eq!(stats.positions_inspected, 1);
+                    assert!(!stats.limit_reached);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verbose_does_not_change_search_result_or_node_count() {
+        let position =
+            PartialPosition::from_usi("sfen 3g1ks2/6g2/4S4/7B1/9/9/9/9/9 b G2rbg2s4n4l18p 1")
+                .unwrap();
+        let wrapped = PositionWrapper::new(position);
+        let runs = [false, true].map(|verbose| {
+            let mut table = DfPnTable::new(1 << 15);
+            let mut stats = SearchStats::default();
+            let result = df_pn_with_stats(&mut table, &wrapped, verbose, &mut stats);
+            assert_eq!(result, (0, u32::MAX));
+            (result, stats.positions_inspected, stats.limit_reached)
+        });
+        assert_eq!(runs[0], runs[1]);
     }
 
     #[test]
