@@ -161,7 +161,7 @@ fn run() -> Result<(), ()> {
 fn print_usage() {
     eprintln!("usage:");
     eprintln!(
-        "  benchmark_harness run [--strict] [--verbose] [--max-positions=<n>] [--move-ordering=current|fixture|nnue-fixture|nnue-model] [--nnue-model=<path>] [--revision=<label>] <positions.jsonl>..."
+        "  benchmark_harness run [--strict] [--verbose] [--max-positions=<n>] [--move-ordering=current|fixture|nnue-fixture|nnue-model] [--nnue-model=<path>] [--nnue-ordering-strength=<0..100>] [--nnue-reply-count-prior] [--revision=<label>] <positions.jsonl>..."
     );
     eprintln!(
         "  benchmark_harness compare --base <base.jsonl> --current <current.jsonl> [--html <report.html>]"
@@ -174,6 +174,8 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
     let mut verbose = false;
     let mut move_ordering_mode = "current".to_owned();
     let mut nnue_model_path = None;
+    let mut nnue_strength = None;
+    let mut reply_count_prior = false;
     let mut max_positions = None;
     let mut inputs = Vec::new();
 
@@ -184,6 +186,16 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
             verbose = true;
         } else if let Some(mode) = arg.strip_prefix("--move-ordering=") {
             move_ordering_mode = mode.to_owned();
+        } else if arg == "--nnue-reply-count-prior" {
+            reply_count_prior = true;
+        } else if let Some(value) = arg.strip_prefix("--nnue-ordering-strength=") {
+            nnue_strength = Some(
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| *v <= 100)
+                    .ok_or_else(|| eprintln!("--nnue-ordering-strength must be in 0..=100"))?,
+            );
         } else if let Some(path) = arg.strip_prefix("--nnue-model=") {
             nnue_model_path = Some(path.to_owned());
         } else if let Some(rest) = arg.strip_prefix("--revision=") {
@@ -206,6 +218,10 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
         return Err(());
     }
 
+    if (nnue_strength.is_some() || reply_count_prior) && move_ordering_mode != "nnue-model" {
+        eprintln!("NNUE ordering options require --move-ordering=nnue-model");
+        return Err(());
+    }
     let move_ordering = match move_ordering_mode.as_str() {
         "current" => MoveOrderingOptions::default(),
         "fixture" => MoveOrderingOptions {
@@ -239,7 +255,15 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
                 }
             };
             MoveOrderingOptions {
-                mode: MoveOrderingMode::NnueModel,
+                mode: MoveOrderingMode::nnue_model_with_strength(nnue_strength.unwrap_or(100))
+                    .map(|mode| {
+                        if reply_count_prior {
+                            mode.with_reply_count()
+                        } else {
+                            mode
+                        }
+                    })
+                    .map_err(|e| eprintln!("{e}"))?,
                 scorer: MoveOrderingScorer::Nnue(scorer),
             }
         }
@@ -253,6 +277,8 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
         "{}",
         json!({
             "type": "metadata",
+            "nnue_reply_count_prior": reply_count_prior,
+            "nnue_ordering_strength": if move_ordering_mode == "nnue-model" { Some(nnue_strength.unwrap_or(100)) } else { None },
             "mode": "run",
             "revision": revision,
             "max_positions": max_positions,
@@ -368,6 +394,30 @@ fn evaluate_position(
     Ok(())
 }
 
+fn df_pn_resolution(proof: u32, disproof: u32, limit: bool) -> &'static str {
+    if limit {
+        "limit_reached"
+    } else if proof == 0 {
+        "mate"
+    } else if disproof == 0 {
+        "nomate"
+    } else {
+        "unknown"
+    }
+}
+
+#[test]
+fn unresolved_proof_numbers_are_not_mate() {
+    assert_eq!(df_pn_resolution(1, u32::MAX, false), "unknown");
+    assert_eq!(
+        df_pn_resolution(u32::MAX - 1, u32::MAX - 1, false),
+        "unknown"
+    );
+    assert_eq!(df_pn_resolution(0, u32::MAX, false), "mate");
+    assert_eq!(df_pn_resolution(u32::MAX, 0, false), "nomate");
+    assert_eq!(df_pn_resolution(0, u32::MAX, true), "limit_reached");
+}
+
 fn evaluate_df_pn(
     record: &PositionRecord,
     position: &PartialPosition,
@@ -391,14 +441,8 @@ fn evaluate_df_pn(
         config,
     );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let resolution = if stats.limit_reached {
-        "limit_reached"
-    } else if (proof_number, disproof_number) == (u32::MAX, 0) {
-        "nomate"
-    } else {
-        "mate"
-    };
-    let correct = if stats.limit_reached {
+    let resolution = df_pn_resolution(proof_number, disproof_number, stats.limit_reached);
+    let correct = if stats.limit_reached || resolution == "unknown" {
         None
     } else if resolution == "nomate" {
         record.expected.map(|expected| expected == Expected::NoMate)

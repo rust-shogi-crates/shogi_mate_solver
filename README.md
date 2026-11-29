@@ -94,6 +94,44 @@ cargo run --release --locked -p benchmark_harness -- run \
   --max-positions=20000 benchmark/issue16-ordering.jsonl
 ```
 
+### NNUE順位と生成順の補間（実験用）
+
+`mate_solver` と `benchmark_harness run` の `--move-ordering=nnue-model` に
+`--nnue-ordering-strength=0..100` を追加できる。省略時は100で、従来のNNUE順と同じ。
+0はNNUEで並べ替えず合法手の生成順を維持する。これは通常移動・駒打ちの分類を優先する
+`--move-ordering=current` とは異なる。0でもモデル指定は必要だが、候補のNNUE採点は省略する。
+
+中間値は、`(100 - strength) × 生成順の順位 + strength × NNUE順位` が小さい順。
+同点は生成順を維持する。NNUE順位は攻め方・守り方に応じた向きで計算するため、
+モデルのスコアの尺度には依存しない。evalでは置換表の優先順位を保ち、同じ優先度の候補内で補間する。
+
+```sh
+./target/release/benchmark_harness run \
+  --move-ordering=nnue-model --nnue-model="$MODEL" \
+  --nnue-ordering-strength=25 --max-positions=20000 "$POSITIONS"
+```
+
+補間率の比較には、既存の `prepare_siblings` で生成した兄弟局面JSONLを使う。
+`compare_rank_prior.rb` は元局面・正規化済み特徴量の連結成分で検証と最終テストを分け、
+詰み・不詰みを半数ずつ選ぶ。親の詰みは既知の詰む子から、不詰みは全合法候補が確定して不詰みの場合だけ採用する。
+
+```sh
+ruby nnue_training/compare_rank_prior.rb "$GROUPS" "$MODEL" "$NEW_RESULT_DIR"
+```
+
+検証256局面で生成順の基準と5・10・25・50・75・100を測る。両探索の誤答数・制限到達数を優先し、
+DF-PNとevalの基準に対する探索数比の最大値、比の合計、率、モデルIDの順で選ぶ。
+その後、選択条件・生成順・選択モデルの100を最終テスト512局面で各5回比較する。
+第2引数にフォルダを渡すと、その下の `**/checkpoints/epoch*.nnue` を候補にできる。再学習はしない。
+結果、コマンド、分割検査、SHA-384、実行時のバイナリ・モデル・スクリプトを結果フォルダに保存する。
+生成する元データはモデルの学習データとも分けること。このスクリプト単体では学習データとの重複を確認しない。
+
 # nnue_training
 
 詳細は [`nnue_training/README.md`](nnue_training/README.md) を参照。
+
+### 応手数を優先する手順序（実験用）
+
+`--move-ordering=nnue-model` に `--nnue-reply-count-prior` を加えると、候補を指した後の合法応手数が少ない手を優先し、同数の候補をNNUEで並べる。攻撃側の候補には玉方の合法応手数、守備側の候補には攻め方の王手数を使う。evalの置換表による優先順位は維持する。`--nnue-ordering-strength=0` を併用すればNNUEを計算せず、応手数が同じなら生成順にする。候補が1手なら手順序評価を省略する。
+
+`compare_rank_prior.rb` の末尾に `reply-count` を付けるとこの方式を比較する。生成順の基準は応手数優先も無効にし、候補側は0も含めて比較する。追加の手生成が必要なので、探索局面数の減少だけで高速化と判断せず、時間も確認する。通常のデフォルトは変更しない。

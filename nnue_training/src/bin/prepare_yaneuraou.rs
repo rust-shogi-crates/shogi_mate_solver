@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     env, fs,
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
@@ -22,6 +22,7 @@ const SOURCE_FILES: [&str; 5] = [
     "mate9.sfen",
     "mate11.sfen",
 ];
+const DEFAULT_ROOT_ROLE: FeatureRole = FeatureRole::Attacker;
 const OUTPUT_FLUSH_INTERVAL: usize = 1_000;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -166,7 +167,7 @@ fn run() -> Result<(), String> {
     let mut max_positions = None;
     let mut seed = 0x5eeda11u64;
     let mut mirror = true;
-    let mut root_role = FeatureRole::Defender;
+    let mut root_role = DEFAULT_ROOT_ROLE;
 
     while let Some(arg) = args.next() {
         if let Some(value) = arg.strip_prefix("--input-dir=") {
@@ -251,6 +252,12 @@ fn run() -> Result<(), String> {
                 continue;
             };
             let mut current = PositionWrapper::new(position);
+            if root_role == FeatureRole::Defender && !current.is_in_check() {
+                return Err(format!(
+                    "{}: defender root is not in check; verify --root-role (YaneuraOu raw data uses attacker)",
+                    source.source_id
+                ));
+            }
 
             emit_known_position(
                 &mut output_writer,
@@ -275,15 +282,9 @@ fn run() -> Result<(), String> {
                 )?;
             }
 
-            let mut candidate_moves = legal_moves(&current);
-            if matches!(root_role, FeatureRole::Attacker) {
-                let check_moves = current
-                    .all_checks()
-                    .into_iter()
-                    .map(|mv| mv.to_usi_owned())
-                    .collect::<BTreeSet<_>>();
-                candidate_moves.retain(|(_, mv)| !check_moves.contains(&mv.to_usi_owned()));
-            }
+            // Sample only edges that can occur in a checking-move mate search.
+            // The historical option name does not imply a forced negative label.
+            let mut candidate_moves = moves_for_role(&current, root_role);
             for _ in 0..negatives_per_position {
                 if limits.check() || candidate_moves.is_empty() {
                     break;
@@ -756,6 +757,33 @@ fn parse_u64(value: &str, flag: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn yaneuraou_roots_are_attacker_and_generate_checked_defenders() {
+        assert_eq!(DEFAULT_ROOT_ROLE, FeatureRole::Attacker);
+        let position = PositionWrapper::new(PartialPosition::from_usi(
+            "sfen ln1gkg1nl/6+P2/2sppps1p/2p3p2/p8/P1P1P3P/2NP1PP2/3s1KSR1/L1+b2G1NL w R2Pbgp 42"
+        ).unwrap());
+        let moves = moves_for_role(&position, DEFAULT_ROOT_ROLE);
+        assert!(!moves.is_empty());
+        for (_, mv) in moves {
+            let mut child = position.clone();
+            child.make_move(mv);
+            assert!(child.is_in_check());
+        }
+        let mut table = DfPnTable::new(1 << 16);
+        let mut stats = dfpnsearch::SearchStats::default();
+        let result = dfpnsearch::df_pn_with_config_and_options_and_stats(
+            &mut table,
+            &position,
+            false,
+            &mut stats,
+            &MoveOrderingOptions::default(),
+            SearchConfig::with_max_positions(20_000),
+        );
+        assert!(!stats.limit_reached);
+        assert_eq!(result, (0, u32::MAX));
+    }
+
     #[test]
     fn threshold_exit_is_not_a_negative_label() {
         let position = PositionWrapper::new(

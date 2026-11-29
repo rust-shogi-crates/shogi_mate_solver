@@ -53,14 +53,14 @@ cargo run --release -p nnue_training --bin prepare_yaneuraou -- \
   --samples-per-file 100 \
   --negatives-per-position 1 \
   --plies 1 \
-  --root-role defender \
+  --root-role attacker \
   --mirror \
   --seed 20261010 \
   --timeout-ms 60000 \
   --max-positions 1000
 ```
 
-本番用の例を作る。`--plies=N`はオフセット0からNまでを生成する。YaneuraOuのraw局面は玉方番なので、`--root-role defender`を使う。この場合、偶数オフセットは玉方、奇数オフセットは攻め方の局面になる。元局面のlabelは配布元の詰み保証から`1`、派生局面のlabelはsolverの`Value::is_mate()`で付ける。
+本番用の例を作る。`--plies=N`はオフセット0からNまでを生成する。YaneuraOuのraw局面は攻め方番なので、`--root-role attacker`を使う。この場合、偶数オフセットは攻め方、奇数オフセットは玉方の局面になる。元局面のlabelは配布元の詰み保証から`1`、派生局面のlabelはDF-PNで確定した結果から付ける。`--negatives-per-position`は歴史的な名前で、現在は探索で許される手から追加候補を抽出し、正負を再判定する。
 
 ```sh
 # 各ファイルから最大100万局面を取り、0〜4手先まで含む学習例を作る
@@ -71,7 +71,7 @@ cargo run --release -p nnue_training --bin prepare_yaneuraou -- \
   --samples-per-file 1000000 \
   --negatives-per-position 1 \
   --plies 4 \
-  --root-role defender \
+  --root-role attacker \
   --mirror \
   --seed 20261010 \
   --timeout-ms 3600000 \
@@ -231,3 +231,5 @@ cp nnue_training/work/yaneuraou-model.nnue nnue_training/models/nnue-trained.nnu
 ```
 
 モデルをcommitするか、サイズを確認してgzipで配布するかは別途判断する。rawデータ、JSONL、スコア、HTMLレポートは`nnue_training/work/`に残し、通常はcommitしない。
+
+旧手順の `--root-role defender` で作ったYaneuraOu教師データは、元局面の役割と詰み保証の対応が誤っているため再生成が必要。攻め方の候補は王手だけを使い、玉方番なのに王手されていない元局面は拒否する。

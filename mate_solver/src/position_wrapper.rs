@@ -66,6 +66,11 @@ impl PositionWrapper {
         shogi_legality_lite::all_legal_moves_partial(&self.inner)
     }
 
+    /// Whether the side to move is currently in check.
+    pub fn is_in_check(&self) -> bool {
+        shogi_legality_lite::is_in_check_partial_lite(&self.inner)
+    }
+
     /// 局面のハッシュ値。この値は衝突してはならない。
     #[inline(always)]
     pub fn zobrist_hash(&self) -> u64 {

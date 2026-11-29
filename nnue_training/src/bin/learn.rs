@@ -27,6 +27,10 @@ struct TrainingExample {
     label: u8,
     transform: String,
     ply_offset: usize,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    search_positions: Option<u64>,
 }
 
 fn main() {
@@ -46,9 +50,18 @@ fn run() -> Result<(), String> {
     let mut epochs = None;
     let mut checkpoint_dir = None;
     let mut learning_rate = 0.01;
+    let mut sibling_ranking = false;
+    let mut cost_ranking = false;
+    let mut ranking_only = false;
 
     while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--checkpoint-dir=") {
+        if arg == "--ranking-only" {
+            ranking_only = true;
+        } else if arg == "--cost-ranking" {
+            cost_ranking = true;
+        } else if arg == "--sibling-ranking" {
+            sibling_ranking = true;
+        } else if let Some(value) = arg.strip_prefix("--checkpoint-dir=") {
             checkpoint_dir = Some(value.to_owned());
         } else if let Some(value) = arg.strip_prefix("--learning-rate=") {
             learning_rate = value.parse::<f64>().map_err(|e| e.to_string())?;
@@ -89,6 +102,9 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if ranking_only && !sibling_ranking && !cost_ranking {
+        return Err("--ranking-only requires --sibling-ranking or --cost-ranking".to_owned());
+    }
     let model_path = model_path.ok_or("missing --model")?;
     let examples_path = examples_path.ok_or("missing --examples")?;
     let output_path = output_path.ok_or("missing --output")?;
@@ -105,13 +121,27 @@ fn run() -> Result<(), String> {
     if let Some(dir) = &checkpoint_dir {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    train_deep_model(
+    if sibling_ranking && cost_ranking {
+        return Err("choose only one of --sibling-ranking and --cost-ranking".to_owned());
+    }
+    let groups = if cost_ranking {
+        load_cost_groups(&examples_path, limit)?
+    } else if sibling_ranking {
+        load_sibling_groups(&examples_path, limit)?
+    } else {
+        Vec::new()
+    };
+    train_deep_model_with_ranking(
         &mut model,
         &deep_examples,
         test_examples.as_deref(),
         epochs,
         learning_rate,
         checkpoint_dir.as_deref(),
+        RankingOptions {
+            groups: &groups,
+            classification: !ranking_only,
+        },
     )?;
 
     fs::write(&output_path, model.to_text())
@@ -154,6 +184,130 @@ fn load_examples(path: &str, limit: Option<usize>) -> Result<Vec<(Vec<u32>, f64)
     Ok(deep_examples)
 }
 
+// One pair per mixed parent per epoch, avoiding quadratic weighting of wide nodes.
+struct SiblingGroup {
+    positive: Vec<usize>,
+    negative: Vec<usize>,
+}
+fn load_sibling_groups(path: &str, limit: Option<usize>) -> Result<Vec<SiblingGroup>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut groups = BTreeMap::<String, (String, String, SiblingGroup)>::new();
+    for (index, line) in text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(limit.unwrap_or(usize::MAX))
+        .enumerate()
+    {
+        let example: TrainingExample = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let parent = example
+            .parent_id
+            .ok_or("--sibling-ranking requires parent_id on every example")?;
+        let entry = groups.entry(parent).or_insert_with(|| {
+            (
+                example.source_id.clone(),
+                example.role.clone(),
+                SiblingGroup {
+                    positive: Vec::new(),
+                    negative: Vec::new(),
+                },
+            )
+        });
+        if entry.0 != example.source_id || entry.1 != example.role {
+            return Err("siblings must share source_id and role".to_owned());
+        }
+        if example.label == 1 {
+            entry.2.positive.push(index);
+        } else {
+            entry.2.negative.push(index);
+        }
+    }
+    let result: Vec<_> = groups
+        .into_values()
+        .map(|g| g.2)
+        .filter(|g| !g.positive.is_empty() && !g.negative.is_empty())
+        .collect();
+    if result.is_empty() {
+        return Err("no resolved mixed-label sibling groups".to_owned());
+    }
+    eprintln!("ranking_groups={}", result.len());
+    Ok(result)
+}
+
+// Cost is a teacher-search proxy, only for independently resolved decisive children.
+// Attacker OR: cheap mate first (higher score). Defender AND: cheap escape first
+// (lower score). Do not prefer cheap children when ALL children must be searched.
+fn cost_pair(children: &[(usize, u8, u64)], child_role: &str) -> Option<SiblingGroup> {
+    let wanted_label = u8::from(child_role == "defender");
+    let mut decisive: Vec<_> = children
+        .iter()
+        .filter(|(_, label, _)| *label == wanted_label)
+        .collect();
+    decisive.sort_by_key(|(index, _, nodes)| (*nodes, *index));
+    let cheapest = decisive.first()?;
+    let expensive = decisive.last()?;
+    if cheapest.2 == 0 || expensive.2 < cheapest.2.saturating_mul(2) {
+        return None;
+    }
+    let (high, low) = if child_role == "defender" {
+        (cheapest.0, expensive.0)
+    } else {
+        (expensive.0, cheapest.0)
+    };
+    Some(SiblingGroup {
+        positive: vec![high],
+        negative: vec![low],
+    })
+}
+
+fn load_cost_groups(path: &str, limit: Option<usize>) -> Result<Vec<SiblingGroup>, String> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut groups = BTreeMap::<String, Vec<(usize, TrainingExample)>>::new();
+    for (index, line) in text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .take(limit.unwrap_or(usize::MAX))
+        .enumerate()
+    {
+        let example: TrainingExample = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let parent = example
+            .parent_id
+            .clone()
+            .ok_or("--cost-ranking requires parent_id")?;
+        if example.search_positions.is_none_or(|n| n == 0) {
+            return Err(
+                "--cost-ranking requires positive search_positions from resolved searches"
+                    .to_owned(),
+            );
+        }
+        groups.entry(parent).or_default().push((index, example));
+    }
+    let mut pairs = Vec::new();
+    for children in groups.values() {
+        let first = &children[0].1;
+        if children
+            .iter()
+            .any(|(_, c)| c.source_id != first.source_id || c.role != first.role)
+        {
+            return Err("siblings must share source_id and role".to_owned());
+        }
+        let costs: Vec<_> = children
+            .iter()
+            .map(|(index, c)| (*index, c.label, c.search_positions.unwrap()))
+            .collect();
+        if let Some(pair) = cost_pair(&costs, &first.role) {
+            pairs.push(pair);
+        }
+    }
+    if pairs.is_empty() {
+        return Err(
+            "no decisive same-label sibling pairs with at least 2x cost difference".to_owned(),
+        );
+    }
+    eprintln!("cost_ranking_groups={}", pairs.len());
+    Ok(pairs)
+}
+
+#[cfg(test)]
 fn train_deep_model(
     model: &mut DeepModel,
     examples: &[(Vec<u32>, f64)],
@@ -162,6 +316,35 @@ fn train_deep_model(
     learning_rate: f64,
     checkpoint_dir: Option<&str>,
 ) -> Result<(), String> {
+    train_deep_model_with_ranking(
+        model,
+        examples,
+        test_examples,
+        epochs,
+        learning_rate,
+        checkpoint_dir,
+        RankingOptions {
+            groups: &[],
+            classification: true,
+        },
+    )
+}
+
+struct RankingOptions<'a> {
+    groups: &'a [SiblingGroup],
+    classification: bool,
+}
+
+fn train_deep_model_with_ranking(
+    model: &mut DeepModel,
+    examples: &[(Vec<u32>, f64)],
+    test_examples: Option<&[(Vec<u32>, f64)]>,
+    epochs: usize,
+    learning_rate: f64,
+    checkpoint_dir: Option<&str>,
+    ranking: RankingOptions<'_>,
+) -> Result<(), String> {
+    let groups = ranking.groups;
     let logit_scale = f64::from(model.logit_scale);
     // ReLU is homogeneous: distribute the stored output shift across four matrices.
     let import_scale = 2.0_f64.powf(f64::from(model.output_shift) / 4.0);
@@ -215,7 +398,11 @@ fn train_deep_model(
         .collect::<Vec<_>>();
     let mut output_bias = f64::from(model.output_bias) / import_scale.powi(4);
 
-    let mut order: Vec<_> = (0..examples.len()).collect();
+    let mut order: Vec<_> = if ranking.classification {
+        (0..examples.len()).collect()
+    } else {
+        Vec::new()
+    };
     let mut random = 20261101_u64;
     for epoch in 1..=epochs {
         for i in (1..order.len()).rev() {
@@ -321,6 +508,71 @@ fn train_deep_model(
                 }
             }
         }
+        let mut rank_loss = 0.0;
+        for group in groups {
+            let positive = &examples[group.positive[(epoch - 1) % group.positive.len()]].0;
+            let negative = &examples[group.negative[(epoch - 1) % group.negative.len()]].0;
+            let floating = FloatingModel {
+                input_weights: &input_weights,
+                layer1_weights: &layer1_weights,
+                layer1_bias: &layer1_bias,
+                layer2_weights: &layer2_weights,
+                layer2_bias: &layer2_bias,
+                output_weights: &output_weights,
+                output_bias,
+                logit_scale,
+            };
+            // Compute BOTH branches before updating any parameter. Each group
+            // specifies higher/lower score targets; the loader accounts for role.
+            let (positive_gradient, negative_gradient, loss) =
+                floating.pair_gradients(positive, negative);
+            rank_loss += loss;
+            for (features, gradient) in
+                [(positive, positive_gradient), (negative, negative_gradient)]
+            {
+                for &feature in features {
+                    let weights = input_weights.get_mut(&feature).expect("training feature");
+                    subtract_gradient(
+                        weights,
+                        &gradient.input,
+                        learning_rate * INPUT_LEARNING_RATE,
+                    );
+                }
+                subtract_gradient(
+                    &mut layer1_weights,
+                    &gradient.w1,
+                    learning_rate * HIDDEN_LEARNING_RATE,
+                );
+                subtract_gradient(
+                    &mut layer1_bias,
+                    &gradient.b1,
+                    learning_rate * HIDDEN_LEARNING_RATE,
+                );
+                subtract_gradient(
+                    &mut layer2_weights,
+                    &gradient.w2,
+                    learning_rate * HIDDEN_LEARNING_RATE,
+                );
+                subtract_gradient(
+                    &mut layer2_bias,
+                    &gradient.b2,
+                    learning_rate * HIDDEN_LEARNING_RATE,
+                );
+                subtract_gradient(
+                    &mut output_weights,
+                    &gradient.output,
+                    learning_rate * OUTPUT_LEARNING_RATE,
+                );
+            }
+            // The shared output bias cancels in the score difference.
+        }
+        if !groups.is_empty() {
+            println!(
+                "ranking epoch {epoch}/{epochs}: online_pair_loss={:.6} pairs={}",
+                rank_loss / groups.len() as f64,
+                groups.len()
+            );
+        }
         let floating_model = FloatingModel {
             input_weights: &input_weights,
             layer1_weights: &layer1_weights,
@@ -354,6 +606,27 @@ fn train_deep_model(
     Ok(())
 }
 
+struct Activations {
+    input: Vec<f64>,
+    z1: Vec<f64>,
+    a1: Vec<f64>,
+    z2: Vec<f64>,
+    a2: Vec<f64>,
+}
+struct Gradient {
+    input: Vec<f64>,
+    w1: Vec<f64>,
+    b1: Vec<f64>,
+    w2: Vec<f64>,
+    b2: Vec<f64>,
+    output: Vec<f64>,
+}
+fn subtract_gradient(weights: &mut [f64], gradient: &[f64], rate: f64) {
+    for (w, g) in weights.iter_mut().zip(gradient) {
+        *w -= rate * g;
+    }
+}
+
 struct FloatingModel<'a> {
     input_weights: &'a BTreeMap<u32, Vec<f64>>,
     layer1_weights: &'a [f64],
@@ -366,6 +639,96 @@ struct FloatingModel<'a> {
 }
 
 impl FloatingModel<'_> {
+    fn pair_gradients(&self, positive: &[u32], negative: &[u32]) -> (Gradient, Gradient, f64) {
+        let p = self.activations(positive);
+        let n = self.activations(negative);
+        let difference =
+            p.a2.iter()
+                .zip(&n.a2)
+                .zip(self.output_weights)
+                .map(|((p, n), w)| (p - n) * w)
+                .sum::<f64>()
+                / self.logit_scale;
+        let delta = (sigmoid(difference) - 1.0) / self.logit_scale;
+        (
+            self.gradient(&p, delta),
+            self.gradient(&n, -delta),
+            binary_loss(difference, 1.0),
+        )
+    }
+    fn activations(&self, features: &[u32]) -> Activations {
+        let mut input = vec![0.0; DEEP_INPUTS];
+        for f in features {
+            if let Some(w) = self.input_weights.get(f) {
+                for (x, w) in input.iter_mut().zip(w) {
+                    *x += w;
+                }
+            }
+        }
+        let (z1, a1) = forward_layer(
+            &input,
+            self.layer1_weights,
+            self.layer1_bias,
+            DEEP_INPUTS,
+            DEEP_HIDDEN_1,
+        );
+        let (z2, a2) = forward_layer(
+            &a1,
+            self.layer2_weights,
+            self.layer2_bias,
+            DEEP_HIDDEN_1,
+            DEEP_HIDDEN_2,
+        );
+        Activations {
+            input,
+            z1,
+            a1,
+            z2,
+            a2,
+        }
+    }
+    fn gradient(&self, a: &Activations, delta: f64) -> Gradient {
+        let b2: Vec<_> =
+            a.z2.iter()
+                .zip(self.output_weights)
+                .map(|(z, w)| if *z >= 0.0 { delta * w } else { 0.0 })
+                .collect();
+        let b1: Vec<_> = (0..DEEP_HIDDEN_1)
+            .map(|i| {
+                if a.z1[i] >= 0.0 {
+                    (0..DEEP_HIDDEN_2)
+                        .map(|j| b2[j] * self.layer2_weights[j * DEEP_HIDDEN_1 + i])
+                        .sum()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let input = (0..DEEP_INPUTS)
+            .map(|i| {
+                (0..DEEP_HIDDEN_1)
+                    .map(|j| b1[j] * self.layer1_weights[j * DEEP_INPUTS + i])
+                    .sum()
+            })
+            .collect();
+        let w1 = b1
+            .iter()
+            .flat_map(|d| a.input.iter().map(move |x| d * x))
+            .collect();
+        let w2 = b2
+            .iter()
+            .flat_map(|d| a.a1.iter().map(move |x| d * x))
+            .collect();
+        Gradient {
+            input,
+            w1,
+            b1,
+            w2,
+            b2,
+            output: a.a2.iter().map(|x| delta * x).collect(),
+        }
+    }
+
     fn export(&self) -> DeepModel {
         let quantize =
             |values: &[f64], scale: f64| values.iter().map(|v| round_weight(v * scale)).collect();
@@ -498,6 +861,347 @@ fn parse_positive(value: &str, flag: &str) -> Result<usize, String> {
 mod tests {
     use super::*;
     use mate_solver::{features::FeatureId, nnue::NnueScorer};
+
+    // Check the ACTUAL classification SGD loop against numerical derivatives,
+    // including signed embeddings and an inactive ReLU. Export rounding allows 1 unit.
+    #[test]
+    fn ranking_only_ignores_classification_labels() {
+        let mut a = DeepModel::empty();
+        let mut b = a.clone();
+        let groups = vec![SiblingGroup {
+            positive: vec![0],
+            negative: vec![1],
+        }];
+        for (model, examples) in [
+            (&mut a, vec![(vec![1], 1.0), (vec![2], 0.0)]),
+            (&mut b, vec![(vec![1], 0.0), (vec![2], 1.0)]),
+        ] {
+            train_deep_model_with_ranking(
+                model,
+                &examples,
+                None,
+                20,
+                1.0,
+                None,
+                RankingOptions {
+                    groups: &groups,
+                    classification: false,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(a, b);
+        assert_eq!(a.output_bias, 0);
+        assert_ne!(a.input_weights[&1], a.input_weights[&2]);
+    }
+
+    #[test]
+    fn classification_step_matches_numerical_gradient_in_every_layer() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(100, vec![0.0; DEEP_INPUTS]);
+        inputs.get_mut(&100).unwrap()[0] = 1.0;
+        inputs.get_mut(&100).unwrap()[1] = -0.5;
+        let mut w1 = vec![0.0; DEEP_INPUTS * DEEP_HIDDEN_1];
+        w1[0] = 0.25;
+        w1[1] = -0.125;
+        w1[DEEP_INPUTS] = 0.125;
+        let mut b1 = vec![-1.0; DEEP_HIDDEN_1];
+        b1[0] = 0.5;
+        b1[1] = 0.25;
+        let mut w2 = vec![0.0; DEEP_HIDDEN_1 * DEEP_HIDDEN_2];
+        w2[0] = 0.5;
+        w2[1] = 0.25;
+        w2[DEEP_HIDDEN_1] = 0.25;
+        let mut b2 = vec![-1.0; DEEP_HIDDEN_2];
+        b2[0] = 0.5;
+        b2[1] = 0.25;
+        let mut output = vec![0.0; DEEP_HIDDEN_2];
+        output[0] = 1.0;
+        output[1] = -0.5;
+        let mut bias = 0.25;
+        macro_rules! floating {
+            () => {
+                FloatingModel {
+                    input_weights: &inputs,
+                    layer1_weights: &w1,
+                    layer1_bias: &b1,
+                    layer2_weights: &w2,
+                    layer2_bias: &b2,
+                    output_weights: &output,
+                    output_bias: bias,
+                    logit_scale: 2.0,
+                }
+            };
+        }
+        for label in [0.0, 1.0] {
+            let examples = [(vec![100], label)];
+            let mut actual = floating!().export();
+            train_deep_model(&mut actual, &examples, None, 1, 0.1, None).unwrap();
+            let epsilon = 1e-5;
+            macro_rules! check {
+                ($parameter:expr, $actual:expr, $rate:expr, $scale:expr) => {{
+                    let before = $parameter;
+                    $parameter = before + epsilon;
+                    let plus = floating!().mean_loss(&examples);
+                    $parameter = before - epsilon;
+                    let minus = floating!().mean_loss(&examples);
+                    $parameter = before;
+                    let gradient = (plus - minus) / (2.0 * epsilon);
+                    let expected = round_weight((before - 0.1 * $rate * gradient) * $scale);
+                    assert!(
+                        (i64::from($actual) - i64::from(expected)).abs() <= 1,
+                        "{} label={label}: actual={} expected={expected}",
+                        stringify!($parameter),
+                        $actual
+                    );
+                }};
+            }
+            for i in [0, 1, 2, 7] {
+                check!(
+                    inputs.get_mut(&100).unwrap()[i],
+                    actual.input_weights[&100][i],
+                    INPUT_LEARNING_RATE,
+                    EXPORT_SCALE
+                );
+            }
+            for i in [0, 1, 2, DEEP_INPUTS, 2 * DEEP_INPUTS] {
+                check!(
+                    w1[i],
+                    actual.layer1_weights[i],
+                    HIDDEN_LEARNING_RATE,
+                    EXPORT_SCALE
+                );
+            }
+            for i in [0, 1, 2] {
+                check!(
+                    b1[i],
+                    actual.layer1_bias[i],
+                    HIDDEN_LEARNING_RATE,
+                    EXPORT_SCALE.powi(2)
+                );
+            }
+            for i in [0, 1, 2, DEEP_HIDDEN_1, 2 * DEEP_HIDDEN_1] {
+                check!(
+                    w2[i],
+                    actual.layer2_weights[i],
+                    HIDDEN_LEARNING_RATE,
+                    EXPORT_SCALE
+                );
+            }
+            for i in [0, 1, 2] {
+                check!(
+                    b2[i],
+                    actual.layer2_bias[i],
+                    HIDDEN_LEARNING_RATE,
+                    EXPORT_SCALE.powi(3)
+                );
+            }
+            for i in [0, 1, 2] {
+                check!(
+                    output[i],
+                    actual.output_weights[i],
+                    OUTPUT_LEARNING_RATE,
+                    EXPORT_SCALE
+                );
+            }
+            // Deliberate bias preconditioner in the production loop: logit_scale^2.
+            check!(
+                bias,
+                actual.output_bias,
+                OUTPUT_LEARNING_RATE * 4.0,
+                EXPORT_SCALE.powi(4)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires NNUE_AUDIT_MODEL and NNUE_AUDIT_EXAMPLES"]
+    fn audit_real_model_against_unprojected_integer_forward() {
+        let model =
+            parse_deep_model(&fs::read_to_string(env::var("NNUE_AUDIT_MODEL").unwrap()).unwrap())
+                .unwrap();
+        let scorer = NnueScorer::from_model(&model.to_text()).unwrap();
+        let examples = load_examples(&env::var("NNUE_AUDIT_EXAMPLES").unwrap(), Some(512)).unwrap();
+        let mut previous = Vec::new();
+        for (ids, _) in &examples {
+            let mut input = vec![0i128; DEEP_INPUTS];
+            for id in ids {
+                if let Some(w) = model.input_weights.get(id) {
+                    for (x, w) in input.iter_mut().zip(w) {
+                        *x += i128::from(*w);
+                    }
+                }
+            }
+            let dense = |x: &[i128], w: &[i32], b: &[i32]| -> Vec<i128> {
+                b.iter()
+                    .enumerate()
+                    .map(|(j, b)| {
+                        let z = i128::from(*b)
+                            + x.iter()
+                                .zip(&w[j * x.len()..(j + 1) * x.len()])
+                                .map(|(x, w)| x * i128::from(*w))
+                                .sum::<i128>();
+                        assert!(i64::try_from(z).is_ok(), "runtime intermediate overflow");
+                        z.max(0)
+                    })
+                    .collect()
+            };
+            let a1 = dense(&input, &model.layer1_weights, &model.layer1_bias);
+            let a2 = dense(&a1, &model.layer2_weights, &model.layer2_bias);
+            let raw = i128::from(model.output_bias)
+                + a2.iter()
+                    .zip(&model.output_weights)
+                    .map(|(a, w)| a * i128::from(*w))
+                    .sum::<i128>();
+            assert!(i64::try_from(raw).is_ok());
+            let expected = (raw >> model.output_shift)
+                .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
+                as i32;
+            let features: Vec<_> = ids.iter().copied().map(FeatureId).collect();
+            assert_eq!(scorer.score(&features), expected);
+            let accumulator = scorer.accumulator(&previous);
+            assert_eq!(
+                scorer.score_accumulator_delta(&accumulator, &previous, &features),
+                expected
+            );
+            previous = features;
+        }
+        println!(
+            "audited {} real positions: direct i128, runtime full, and delta agree",
+            examples.len()
+        );
+    }
+
+    // Independent bounded AND/OR recursion: no DF-PN, proof numbers, or TT.
+    fn reference_mate(
+        position: &PositionWrapper,
+        role: FeatureRole,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let moves = if role == FeatureRole::Attacker {
+            position.all_checks()
+        } else {
+            position.all_evasions()
+        };
+        if moves.is_empty() {
+            return Some(role == FeatureRole::Defender);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let decisive = role == FeatureRole::Attacker;
+        let mut unknown = false;
+        for mv in moves {
+            let mut child = position.clone();
+            child.make_move(mv);
+            match reference_mate(&child, role.flip(), depth - 1, budget) {
+                Some(value) if value == decisive => return Some(decisive),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+        if unknown { None } else { Some(!decisive) }
+    }
+
+    #[test]
+    #[ignore = "requires NNUE_AUDIT_EXAMPLES; checks up to 64 examples per role/label"]
+    fn audit_teacher_labels_with_independent_bounded_search() {
+        let text = fs::read_to_string(env::var("NNUE_AUDIT_EXAMPLES").unwrap()).unwrap();
+        let mut sampled = [0; 4];
+        let mut resolved = [0; 4];
+        let mut mismatches = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let row: TrainingExample = serde_json::from_str(line).unwrap();
+            let role = match row.role.as_str() {
+                "attacker" => FeatureRole::Attacker,
+                "defender" => FeatureRole::Defender,
+                _ => panic!("invalid role"),
+            };
+            let cell = 2 * usize::from(role == FeatureRole::Defender) + usize::from(row.label);
+            if sampled[cell] == 64 {
+                continue;
+            }
+            sampled[cell] += 1;
+            let position = PositionWrapper::new(
+                PartialPosition::from_usi(&format!("sfen {}", row.sfen)).unwrap(),
+            );
+            if let Some(mate) = reference_mate(&position, role, 5, &mut 5000) {
+                resolved[cell] += 1;
+                if mate != (row.label == 1) {
+                    mismatches.push((row.id, row.role, row.label, mate));
+                }
+            }
+        }
+        println!(
+            "cells=[attacker/0,attacker/1,defender/0,defender/1] sampled={sampled:?} independently_resolved={resolved:?} mismatches={mismatches:?}"
+        );
+        assert!(resolved.iter().sum::<usize>() > 0);
+        assert!(mismatches.is_empty());
+    }
+
+    #[test]
+    fn cost_targets_follow_or_and_semantics() {
+        let children = [(0, 1, 2), (1, 1, 10), (2, 0, 1), (3, 0, 8)];
+        let attacker = cost_pair(&children, "defender").unwrap();
+        assert_eq!((attacker.positive, attacker.negative), (vec![0], vec![1]));
+        let defender = cost_pair(&children, "attacker").unwrap();
+        assert_eq!((defender.positive, defender.negative), (vec![3], vec![2]));
+        assert!(cost_pair(&[(0, 1, 3), (1, 1, 5)], "defender").is_none());
+        assert!(cost_pair(&[(0, 0, 1), (1, 0, 10)], "defender").is_none());
+        assert!(cost_pair(&[(0, 1, 1), (1, 1, 10)], "attacker").is_none());
+        assert!(cost_pair(&[(0, 1, 0), (1, 1, 10)], "defender").is_none());
+    }
+
+    #[test]
+    fn pair_gradients_match_finite_differences_and_cancel_bias() {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(1, vec![0.02; DEEP_INPUTS]);
+        inputs.insert(2, vec![0.01; DEEP_INPUTS]);
+        inputs.insert(3, vec![0.03; DEEP_INPUTS]);
+        let mut w1 = vec![0.01; DEEP_INPUTS * DEEP_HIDDEN_1];
+        let b1 = vec![0.02; DEEP_HIDDEN_1];
+        let w2 = vec![0.03; DEEP_HIDDEN_1 * DEEP_HIDDEN_2];
+        let b2 = vec![0.04; DEEP_HIDDEN_2];
+        let output = vec![0.05; DEEP_HIDDEN_2];
+        let make = |w1: &[f64], bias, positive: &[u32], negative: &[u32]| {
+            FloatingModel {
+                input_weights: &inputs,
+                layer1_weights: w1,
+                layer1_bias: &b1,
+                layer2_weights: &w2,
+                layer2_bias: &b2,
+                output_weights: &output,
+                output_bias: bias,
+                logit_scale: 2.0,
+            }
+            .pair_gradients(positive, negative)
+        };
+        let (p, n, loss) = make(&w1, 0.0, &[1, 3], &[2, 3]);
+        let epsilon = 1e-6;
+        w1[0] += epsilon;
+        let plus = make(&w1, 0.0, &[1, 3], &[2, 3]).2;
+        w1[0] -= 2.0 * epsilon;
+        let minus = make(&w1, 0.0, &[1, 3], &[2, 3]).2;
+        w1[0] += epsilon;
+        assert!(((plus - minus) / (2.0 * epsilon) - (p.w1[0] + n.w1[0])).abs() < 1e-8);
+        assert!((make(&w1, 1000.0, &[1, 3], &[2, 3]).2 - loss).abs() < 1e-12);
+        subtract_gradient(&mut w1, &p.w1, 0.01);
+        subtract_gradient(&mut w1, &n.w1, 0.01);
+        assert!(make(&w1, 0.0, &[1, 3], &[2, 3]).2 < loss);
+        let (p, n, _) = make(&w1, 0.0, &[1, 3], &[1, 3]);
+        assert!(
+            p.input
+                .iter()
+                .zip(n.input)
+                .all(|(p, n)| (p + n).abs() < 1e-12)
+        );
+        assert!(p.w1.iter().zip(n.w1).all(|(p, n)| (p + n).abs() < 1e-12));
+    }
 
     #[test]
     fn learns_opposite_labels_for_translated_positions() {

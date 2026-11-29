@@ -97,6 +97,8 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         sfen: None,
     };
     let mut nnue_model_path = None;
+    let mut nnue_strength = None;
+    let mut reply_count_prior = false;
     let mut move_ordering_mode = "current".to_owned();
     let mut args = args.peekable();
     while let Some(a) = args.next() {
@@ -119,6 +121,16 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             };
         } else if let Some(rest) = a.strip_prefix("--engine-path=") {
             opts.engine_path = Some(rest.to_owned());
+        } else if a == "--nnue-reply-count-prior" {
+            reply_count_prior = true;
+        } else if let Some(value) = a.strip_prefix("--nnue-ordering-strength=") {
+            nnue_strength = Some(
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| *v <= 100)
+                    .ok_or("--nnue-ordering-strength must be in 0..=100")?,
+            );
         } else if let Some(rest) = a.strip_prefix("--nnue-model=") {
             nnue_model_path = Some(rest.to_owned());
         } else if let Some(rest) = a.strip_prefix("--max-positions=") {
@@ -136,6 +148,9 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
         } else {
             return Err(format!("unknown argument: {a}"));
         }
+    }
+    if (nnue_strength.is_some() || reply_count_prior) && move_ordering_mode != "nnue-model" {
+        return Err("NNUE ordering options require --move-ordering=nnue-model".to_owned());
     }
     opts.move_ordering = match move_ordering_mode.as_str() {
         "current" => MoveOrderingOptions::default(),
@@ -155,7 +170,14 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Opts, String> {
             let scorer = NnueScorer::from_model(&text)
                 .map_err(|error| format!("parse NNUE model {path}: {error}"))?;
             MoveOrderingOptions {
-                mode: MoveOrderingMode::NnueModel,
+                mode: MoveOrderingMode::nnue_model_with_strength(nnue_strength.unwrap_or(100))
+                    .map(|mode| {
+                        if reply_count_prior {
+                            mode.with_reply_count()
+                        } else {
+                            mode
+                        }
+                    })?,
                 scorer: MoveOrderingScorer::Nnue(scorer),
             }
         }

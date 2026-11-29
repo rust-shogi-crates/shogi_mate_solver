@@ -82,6 +82,62 @@ pub enum MoveOrderingMode {
     NnueFixture,
     /// Order DF-PN candidates solely by NNUE score, across move categories.
     NnueModel,
+    /// Mix candidate-generation rank with global NNUE rank (0..=100 percent NNUE).
+    NnueModelBlend(u8),
+    /// Prefer fewer legal replies, then interpolate NNUE and generation ranks.
+    NnueModelReplyCount(u8),
+}
+
+impl MoveOrderingMode {
+    pub fn nnue_model_with_strength(strength: u8) -> Result<Self, &'static str> {
+        match strength {
+            100 => Ok(Self::NnueModel),
+            0..=99 => Ok(Self::NnueModelBlend(strength)),
+            _ => Err("--nnue-ordering-strength must be in 0..=100"),
+        }
+    }
+    pub fn with_reply_count(self) -> Self {
+        Self::NnueModelReplyCount(self.nnue_strength())
+    }
+    fn reply_count_prior(self) -> bool {
+        matches!(self, Self::NnueModelReplyCount(_))
+    }
+    fn nnue_strength(self) -> u8 {
+        match self {
+            Self::NnueModelBlend(strength) | Self::NnueModelReplyCount(strength) => {
+                strength.min(100)
+            }
+            _ => 100,
+        }
+    }
+}
+
+// Rank interpolation is independent of the model's arbitrary score scale.
+// Keep eval's TT primary key ahead of both ranks. Re-rank within each primary group.
+fn sort_with_rank_prior<P: Ord + Copy>(ordered: &mut [(P, i64, usize, Move)], strength: u8) {
+    ordered.sort_unstable_by_key(|&(primary, score, index, _)| (primary, score, index));
+    if strength == 100 {
+        return;
+    }
+    let mut baseline_ranks = vec![0; ordered.len()];
+    let mut start = 0;
+    while start < ordered.len() {
+        let mut end = start + 1;
+        while end < ordered.len() && ordered[end].0 == ordered[start].0 {
+            end += 1;
+        }
+        let mut indices: Vec<_> = ordered[start..end].iter().map(|row| row.2).collect();
+        indices.sort_unstable();
+        for (rank, index) in indices.into_iter().enumerate() {
+            baseline_ranks[index] = rank;
+        }
+        for (nnue_rank, row) in ordered[start..end].iter_mut().enumerate() {
+            row.1 = (100 - i64::from(strength)) * baseline_ranks[row.2] as i64
+                + i64::from(strength) * nnue_rank as i64;
+        }
+        start = end;
+    }
+    ordered.sort_unstable_by_key(|&(primary, rank, index, _)| (primary, rank, index));
 }
 
 pub fn order_df_pn_moves(
@@ -90,12 +146,20 @@ pub fn order_df_pn_moves(
     role: FeatureRole,
     options: &MoveOrderingOptions,
 ) {
+    if moves.len() < 2 {
+        return;
+    }
     if options.mode == MoveOrderingMode::Current {
         moves.sort_unstable_by_key(|&mv| df_pn_primary_key(mv));
         return;
     }
 
+    let strength = options.mode.nnue_strength();
+    if strength == 0 && !options.mode.reply_count_prior() {
+        return;
+    }
     let base_accumulator = match &options.scorer {
+        _ if strength == 0 => None,
         MoveOrderingScorer::Fixture(_) => None,
         MoveOrderingScorer::Nnue(scorer) => {
             Some(scorer.accumulator(&position_features(position, role)))
@@ -106,22 +170,33 @@ pub fn order_df_pn_moves(
         .copied()
         .enumerate()
         .map(|(index, mv)| {
-            let primary = if options.mode == MoveOrderingMode::NnueModel {
+            let primary = if options.mode.reply_count_prior() {
+                let mut child = position.clone();
+                child.make_move(mv);
+                legal_reply_count(&child, role)
+            } else if matches!(
+                options.mode,
+                MoveOrderingMode::NnueModel | MoveOrderingMode::NnueModelBlend(_)
+            ) {
                 0
             } else {
-                df_pn_primary_key(mv)
+                usize::from(df_pn_primary_key(mv))
             };
-            let score = score_child_position(
-                &options.scorer,
-                base_accumulator.as_ref(),
-                position,
-                mv,
-                role,
-            );
+            let score = if strength == 0 {
+                0
+            } else {
+                score_child_position(
+                    &options.scorer,
+                    base_accumulator.as_ref(),
+                    position,
+                    mv,
+                    role,
+                )
+            };
             (primary, score_order_key(score, role), index, mv)
         })
         .collect();
-    ordered.sort_unstable_by_key(|&(primary, score, index, _)| (primary, score, index));
+    sort_with_rank_prior(&mut ordered, strength);
     for (destination, (_, _, _, mv)) in moves.iter_mut().zip(ordered) {
         *destination = mv;
     }
@@ -134,6 +209,9 @@ pub fn order_eval_moves_with_role(
     role: FeatureRole,
     options: &MoveOrderingOptions,
 ) {
+    if moves.len() < 2 {
+        return;
+    }
     match options.mode {
         MoveOrderingMode::Current => moves.sort_unstable_by_key(|&mv| {
             let mut cp = position.clone();
@@ -146,8 +224,12 @@ pub fn order_eval_moves_with_role(
         }),
         MoveOrderingMode::FixtureScore
         | MoveOrderingMode::NnueFixture
-        | MoveOrderingMode::NnueModel => {
+        | MoveOrderingMode::NnueModel
+        | MoveOrderingMode::NnueModelBlend(_)
+        | MoveOrderingMode::NnueModelReplyCount(_) => {
+            let strength = options.mode.nnue_strength();
             let base_accumulator = match &options.scorer {
+                _ if strength == 0 => None,
                 MoveOrderingScorer::Fixture(_) => None,
                 MoveOrderingScorer::Nnue(scorer) => {
                     Some(scorer.accumulator(&position_features(position, role)))
@@ -164,21 +246,41 @@ pub fn order_eval_moves_with_role(
                         .fetch(cp.zobrist_hash())
                         .map(|(_, delta)| delta)
                         .unwrap_or(1);
-                    let score = score_child_position(
-                        &options.scorer,
-                        base_accumulator.as_ref(),
-                        position,
-                        mv,
-                        role,
+                    let primary = (
+                        primary,
+                        if options.mode.reply_count_prior() {
+                            legal_reply_count(&cp, role)
+                        } else {
+                            0
+                        },
                     );
+                    let score = if strength == 0 {
+                        0
+                    } else {
+                        score_child_position(
+                            &options.scorer,
+                            base_accumulator.as_ref(),
+                            position,
+                            mv,
+                            role,
+                        )
+                    };
                     (primary, score_order_key(score, role), index, mv)
                 })
                 .collect();
-            ordered.sort_unstable_by_key(|&(primary, score, index, _)| (primary, score, index));
+            sort_with_rank_prior(&mut ordered, strength);
             for (destination, (_, _, _, mv)) in moves.iter_mut().zip(ordered) {
                 *destination = mv;
             }
         }
+    }
+}
+
+// Count legal replies without searching or consulting teacher labels.
+fn legal_reply_count(child: &PositionWrapper, parent_role: FeatureRole) -> usize {
+    match parent_role {
+        FeatureRole::Attacker => child.all_evasions().len(),
+        FeatureRole::Defender => child.all_checks().len(),
     }
 }
 
@@ -226,6 +328,98 @@ mod tests {
     use super::*;
     use shogi_core::{Color, PartialPosition, Piece, PieceKind, Square};
     use shogi_usi_parser::FromUsi;
+
+    #[test]
+    fn reply_prior_prefers_terminal_children_and_preserves_eval_tt_priority() {
+        let cases = [
+            (
+                "1n1lB4/9/lp1s+R2p1/2Ppp1Gn1/p1pP1p2p/3GP1PPn/L1sS2GSg/2+R6/4k1bK1 b NL2P3p 251",
+                FeatureRole::Attacker,
+                Move::Normal {
+                    from: Square::SQ_7H,
+                    to: Square::SQ_4H,
+                    promote: false,
+                },
+                Move::Normal {
+                    from: Square::SQ_7H,
+                    to: Square::SQ_5H,
+                    promote: false,
+                },
+            ),
+            (
+                "l+N3k2l/3sg1gP1/5s+R2/3Bpp2p/2P6/1PSPP1n1P/1+pG2P3/p+p1BG4/L2K3NL b RSN2P3p 91",
+                FeatureRole::Defender,
+                Move::Normal {
+                    from: Square::SQ_1F,
+                    to: Square::SQ_1E,
+                    promote: false,
+                },
+                Move::Normal {
+                    from: Square::SQ_3C,
+                    to: Square::SQ_4B,
+                    promote: false,
+                },
+            ),
+        ];
+        for (sfen, role, other, terminal) in cases {
+            let position =
+                PositionWrapper::new(PartialPosition::from_usi(&format!("sfen {sfen}")).unwrap());
+            let mut terminal_child = position.clone();
+            terminal_child.make_move(terminal);
+            let mut other_child = position.clone();
+            other_child.make_move(other);
+            assert_eq!(legal_reply_count(&terminal_child, role), 0);
+            assert!(legal_reply_count(&other_child, role) > 0);
+            let options = MoveOrderingOptions {
+                mode: MoveOrderingMode::nnue_model_with_strength(0)
+                    .unwrap()
+                    .with_reply_count(),
+                ..MoveOrderingOptions::default()
+            };
+            let mut moves = [other, terminal];
+            order_df_pn_moves(&mut moves, &position, role, &options);
+            assert_eq!(moves, [terminal, other]);
+            let mut table = DfPnTable::new(16);
+            moves = [other, terminal];
+            order_eval_moves_with_role(&mut moves, &position, &table, role, &options);
+            assert_eq!(moves, [terminal, other]);
+            table.insert(other_child.zobrist_hash(), (1, 2));
+            table.insert(terminal_child.zobrist_hash(), (1, 8));
+            order_eval_moves_with_role(&mut moves, &position, &table, role, &options);
+            assert_eq!(moves, [other, terminal]);
+        }
+    }
+
+    #[test]
+    fn rank_blend_endpoints_ties_and_tt_priority() {
+        let mv = Move::Normal {
+            from: Square::SQ_5E,
+            to: Square::SQ_5D,
+            promote: false,
+        };
+        let input = vec![
+            (1u32, 30, 0, mv),
+            (0, 30, 1, mv),
+            (1, 10, 2, mv),
+            (0, 10, 3, mv),
+            (1, 20, 4, mv),
+        ];
+        for (strength, expected) in [
+            (0, vec![1, 3, 0, 2, 4]),
+            (25, vec![1, 3, 0, 2, 4]),
+            (50, vec![1, 3, 2, 0, 4]),
+            (100, vec![3, 1, 2, 4, 0]),
+        ] {
+            let mut rows = input.clone();
+            sort_with_rank_prior(&mut rows, strength);
+            assert_eq!(rows.iter().map(|r| r.2).collect::<Vec<_>>(), expected);
+        }
+        assert!(MoveOrderingMode::nnue_model_with_strength(101).is_err());
+        assert_eq!(
+            MoveOrderingMode::nnue_model_with_strength(100),
+            Ok(MoveOrderingMode::NnueModel)
+        );
+    }
 
     #[test]
     fn trained_ordering_uses_child_role_and_parent_objective_for_both_colors() {
