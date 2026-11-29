@@ -135,3 +135,23 @@ DF-PNとevalの基準に対する探索数比の最大値、比の合計、率�
 `--move-ordering=nnue-model` に `--nnue-reply-count-prior` を加えると、候補を指した後の合法応手数が少ない手を優先し、同数の候補をNNUEで並べる。攻撃側の候補には玉方の合法応手数、守備側の候補には攻め方の王手数を使う。evalの置換表による優先順位は維持する。`--nnue-ordering-strength=0` を併用すればNNUEを計算せず、応手数が同じなら生成順にする。候補が1手なら手順序評価を省略する。
 
 `compare_rank_prior.rb` の末尾に `reply-count` を付けるとこの方式を比較する。生成順の基準は応手数優先も無効にし、候補側は0も含めて比較する。追加の手生成が必要なので、探索局面数の減少だけで高速化と判断せず、時間も確認する。通常のデフォルトは変更しない。
+
+## 1手詰め routine
+
+`mate_solver::one_move_mate::one_move_mate_routine(&position, &checks)` は、
+`PositionWrapper::all_checks()` が生成した王手一覧を再利用し、合法な1手詰めを返す。
+玉の逃げ、盤上の応手、射線上の合駒を調べ、応手が見つかった時点で候補を棄却する。
+打ち歩詰めは除外し、離れた王手、開き王手、両王手、逆王手も扱う。
+df-pn の攻め方ノードで初期の証明数・反証数 `(1, 1)` を持つ場合に呼び出し、
+詰みなら親と詰み直後の子を置換表に記録する。手数・余り駒を評価する eval 探索は
+従来どおり候補を比較し、解答手順を復元する。
+
+```sh
+cargo test --release -p mate_solver one_move_mate
+cargo test --release -p mate_solver benchmark_one_move_mate_routine -- --ignored --nocapture
+cargo run --release -p benchmark_harness -- run --strict \
+  benchmark/issue16-ordering.jsonl benchmark/one-move-mate.jsonl
+```
+
+検証内容は [単体テストのコメント](mate_solver/src/one_move_mate.rs) を参照。
+乱数で作った局面との照合は `agrees_with_exhaustive_oracle_on_seeded_sparse_positions` に記載している。

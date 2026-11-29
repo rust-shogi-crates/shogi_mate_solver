@@ -786,11 +786,10 @@ mod tests {
 
     #[test]
     fn threshold_exit_is_not_a_negative_label() {
+        // Keep this beyond the small proof threshold even with mate-in-one detection.
         let position = PositionWrapper::new(
-            PartialPosition::from_usi(
-                "sfen ln1g2k2/2s2R3/p2ppS2p/3b5/2P2p1p1/4n4/P1NPP+l2P/1SG2G3/+r1S1K3L b GNL6Pbp 71",
-            )
-            .unwrap(),
+            PartialPosition::from_usi("sfen 5kgnl/9/4+B1pp1/8p/9/9/9/9/9 b 2S2rb3g2s3n3l15p 1")
+                .unwrap(),
         );
         let mut table = DfPnTable::new(1 << 16);
         let mut limits = Limits::new(60_000, Some(20_000));
