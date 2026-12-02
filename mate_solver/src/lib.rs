@@ -16,6 +16,7 @@ pub mod eval;
 pub mod features;
 pub mod move_ordering;
 pub mod nnue;
+pub mod one_move_mate;
 pub mod position_wrapper;
 pub mod tt;
 

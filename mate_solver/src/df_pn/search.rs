@@ -274,6 +274,16 @@ pub fn mid_with_options_and_stats(
         put_in_hash(dfpn_tbl, position.zobrist_hash(), (u32::MAX, 0));
         return (u32::MAX, 0);
     }
+    // Probe attacker entries with initial proof numbers before expanding children.
+    if matches!(node_kind, NodeKind::Or) && (phi, delta) == (1, 1) {
+        if let Some(mv) = crate::one_move_mate::one_move_mate_routine(position, &moves) {
+            let mut child = position.clone();
+            child.make_move(mv);
+            put_in_hash(dfpn_tbl, child.zobrist_hash(), (u32::MAX, 0));
+            put_in_hash(dfpn_tbl, position.zobrist_hash(), (0, u32::MAX));
+            return (0, u32::MAX);
+        }
+    }
     let role = match node_kind {
         NodeKind::Or => FeatureRole::Attacker,
         NodeKind::And => FeatureRole::Defender,
@@ -440,6 +450,57 @@ mod tests {
     use shogi_core::PartialPosition;
     use shogi_usi_parser::FromUsi;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn one_move_mate_is_proven_without_expanding_a_child() {
+        let position = PartialPosition::from_usi("sfen 7lk/7p1/7G1/9/9/9/9/9/9 b G 1").unwrap();
+        let wrapped = PositionWrapper::new(position);
+        let mut table = DfPnTable::new(1 << 12);
+        let mut stats = SearchStats::default();
+        assert_eq!(
+            df_pn_with_stats(&mut table, &wrapped, false, &mut stats),
+            (0, u32::MAX)
+        );
+        assert_eq!(stats.positions_inspected, 1);
+        assert_eq!(table.fetch(wrapped.zobrist_hash()), Some((0, u32::MAX)));
+        let mv =
+            crate::one_move_mate::one_move_mate_routine(&wrapped, &wrapped.all_checks()).unwrap();
+        let mut child = wrapped.clone();
+        child.make_move(mv);
+        assert_eq!(table.fetch(child.zobrist_hash()), Some((u32::MAX, 0)));
+        assert!(child.all_evasions().is_empty());
+    }
+
+    #[test]
+    fn one_move_mate_respects_limits_and_preserves_solution_reconstruction() {
+        let position = PartialPosition::from_usi("sfen 7lk/7p1/7G1/9/9/9/9/9/9 b G 1").unwrap();
+        let wrapped = PositionWrapper::new(position.clone());
+        let mut table = DfPnTable::new(1 << 12);
+        let mut stats = SearchStats::default();
+        let result = df_pn_with_config_and_options_and_stats(
+            &mut table,
+            &wrapped,
+            false,
+            &mut stats,
+            &MoveOrderingOptions::default(),
+            SearchConfig::with_max_positions(1),
+        );
+        assert_ne!(result, (0, u32::MAX));
+        assert!(stats.limit_reached);
+        assert_eq!(table.fetch(wrapped.zobrist_hash()), None);
+        let answer = crate::search(&position, 0).inner.unwrap();
+        assert!(matches!(answer.resolution, crate::Resolution::Mate));
+        assert!(answer.branches.iter().any(|branch| branch.moves.len() == 1));
+        for branch in answer
+            .branches
+            .iter()
+            .filter(|branch| branch.moves.len() == 1)
+        {
+            let mut child = wrapped.clone();
+            child.make_move(branch.moves[0]);
+            assert!(child.is_in_check() && child.all_evasions().is_empty());
+        }
+    }
 
     #[test]
     fn solve_mate_problem_works_0() {
