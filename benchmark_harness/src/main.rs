@@ -161,7 +161,7 @@ fn run() -> Result<(), ()> {
 fn print_usage() {
     eprintln!("usage:");
     eprintln!(
-        "  benchmark_harness run [--strict] [--verbose] [--max-positions=<n>] [--move-ordering=current|fixture|nnue-fixture|nnue-model] [--nnue-model=<path>] [--nnue-ordering-strength=<0..100>] [--nnue-reply-count-prior] [--revision=<label>] <positions.jsonl>..."
+        "  benchmark_harness run [--strict] [--verbose] [--max-positions=<n>] [--move-ordering=current|fixture|nnue-fixture|nnue-model] [--nnue-model=<path>] [--nnue-cache-size=<buckets;0=off>] [--nnue-ordering-strength=<0..100>] [--nnue-reply-count-prior] [--revision=<label>] <positions.jsonl>..."
     );
     eprintln!(
         "  benchmark_harness compare --base <base.jsonl> --current <current.jsonl> [--html <report.html>]"
@@ -176,6 +176,7 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
     let mut nnue_model_path = None;
     let mut nnue_strength = None;
     let mut reply_count_prior = false;
+    let mut nnue_cache_size = 1usize << 16;
     let mut max_positions = None;
     let mut inputs = Vec::new();
 
@@ -184,6 +185,14 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
             strict = true;
         } else if arg == "--verbose" {
             verbose = true;
+        } else if let Some(value) = arg.strip_prefix("--nnue-cache-size=") {
+            nnue_cache_size = value
+                .parse::<usize>()
+                .ok()
+                .filter(|&size| size == 0 || (size >= 2 && size.is_power_of_two()))
+                .ok_or_else(|| {
+                    eprintln!("--nnue-cache-size must be zero or a power of two >= 2")
+                })?;
         } else if let Some(mode) = arg.strip_prefix("--move-ordering=") {
             move_ordering_mode = mode.to_owned();
         } else if arg == "--nnue-reply-count-prior" {
@@ -247,13 +256,14 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
                     return Err(());
                 }
             };
-            let scorer = match NnueScorer::from_model(&text) {
+            let mut scorer = match NnueScorer::from_model(&text) {
                 Ok(scorer) => scorer,
                 Err(error) => {
                     eprintln!("parse NNUE model {path}: {error}");
                     return Err(());
                 }
             };
+            scorer.set_cache_size(nnue_cache_size);
             MoveOrderingOptions {
                 mode: MoveOrderingMode::nnue_model_with_strength(nnue_strength.unwrap_or(100))
                     .map(|mode| {
@@ -277,6 +287,7 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
         "{}",
         json!({
             "type": "metadata",
+            "nnue_cache_size": nnue_cache_size,
             "nnue_reply_count_prior": reply_count_prior,
             "nnue_ordering_strength": if move_ordering_mode == "nnue-model" { Some(nnue_strength.unwrap_or(100)) } else { None },
             "mode": "run",
@@ -425,6 +436,9 @@ fn evaluate_df_pn(
     move_ordering: &MoveOrderingOptions,
     max_positions: Option<u64>,
 ) {
+    if let MoveOrderingScorer::Nnue(scorer) = &move_ordering.scorer {
+        scorer.clear_cache();
+    }
     let mut df_pn = DfPnTable::new(TABLE_SIZE);
     let mut stats = dfpnsearch::SearchStats::default();
     let wrapped = PositionWrapper::new(position.clone());
@@ -485,6 +499,9 @@ fn evaluate_eval(
     move_ordering: &MoveOrderingOptions,
     max_positions: Option<u64>,
 ) {
+    if let MoveOrderingScorer::Nnue(scorer) = &move_ordering.scorer {
+        scorer.clear_cache();
+    }
     let mut df_pn = DfPnTable::new(TABLE_SIZE);
     let mut eval = EvalTable::new(TABLE_SIZE);
     let mut seed_stats = dfpnsearch::SearchStats::default();

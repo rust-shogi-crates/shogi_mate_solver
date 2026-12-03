@@ -1,8 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::features::FeatureId;
+use crate::features::{FeatureId, FeatureRole};
 
+mod cache;
 pub mod parse;
+use cache::ScoreCache;
 
 const HIDDEN_UNITS: usize = 2;
 const MAX_FEATURE_WEIGHTS: usize = 256;
@@ -20,6 +22,7 @@ struct FeatureWeight {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NnueScorer {
+    cache: Box<ScoreCache>,
     deep_model: Option<parse::DeepModel>,
     deep_feature_weights: Option<Arc<BTreeMap<u32, Vec<i64>>>>,
     hidden_bias: [i32; HIDDEN_UNITS],
@@ -52,6 +55,7 @@ impl Default for NnueScorer {
 impl NnueScorer {
     fn empty() -> Self {
         Self {
+            cache: Box::new(ScoreCache::new(0)),
             deep_model: None,
             deep_feature_weights: None,
             hidden_bias: [0, 0],
@@ -73,10 +77,30 @@ impl NnueScorer {
         let deep_model = parse::parse_deep_model(text)?;
         let deep_feature_weights = project_feature_weights(&deep_model);
         Ok(Self {
+            cache: Box::new(ScoreCache::new(1 << 16)),
             deep_model: Some(deep_model),
             deep_feature_weights: Some(Arc::new(deep_feature_weights)),
             ..Self::empty()
         })
+    }
+
+    /// Sets the number of four-entry cache buckets; zero disables caching.
+    /// Changing the size discards cached scores. Nonzero sizes must be powers of two >= 2.
+    pub fn set_cache_size(&mut self, size: usize) {
+        *self.cache = ScoreCache::new(size);
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
+    pub(crate) fn cached_score(
+        &self,
+        key: u64,
+        role: FeatureRole,
+        compute: impl FnOnce() -> i32,
+    ) -> i32 {
+        self.cache.score(key, role, compute)
     }
 
     pub fn score(&self, features: &[FeatureId]) -> i32 {
