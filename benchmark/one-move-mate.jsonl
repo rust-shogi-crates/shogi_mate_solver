@@ -1,0 +1,5 @@
+{"id":"one-move-gold-drop","sfen":"7lk/7p1/7G1/9/9/9/9/9/9 b G 1","expected":"mate","expected_plies":1}
+{"id":"one-move-knight-drop","sfen":"7bk/8p/6G2/9/9/9/9/9/9 b N 1","expected":"mate","expected_plies":1}
+{"id":"one-move-distant-rook","sfen":"7lk/7p1/7G1/9/9/9/9/9/9 b R 1","expected":"mate","expected_plies":1}
+{"id":"one-move-promotion-capture","sfen":"7lk/7pp/7GR/9/9/9/9/9/9 b - 1","expected":"mate","expected_plies":1}
+{"id":"one-move-discovered-check","sfen":"7lk/7p1/7GS/8R/9/9/9/9/9 b - 1","expected":"mate","expected_plies":1}

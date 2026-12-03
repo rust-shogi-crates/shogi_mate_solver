@@ -44,16 +44,21 @@ impl PositionWrapper {
                 }
             }
         }
+        let in_check = self.is_in_check();
         let hand = self.inner.hand_of_a_player(side);
         for piece_kind in Hand::all_hand_pieces() {
             if unsafe { hand.count(piece_kind).unwrap_unchecked() } == 0 {
                 continue;
             }
             for to in shogi_legality_lite::all_drop_checks_partial(&self.inner, piece_kind) {
-                moves.push(Move::Drop {
+                let mv = Move::Drop {
                     piece: Piece::new(piece_kind, side),
                     to,
-                });
+                };
+                // Checking-drop geometry alone does not ensure our king is safe.
+                if !in_check || shogi_legality_lite::is_legal_partial_lite(&self.inner, mv) {
+                    moves.push(mv);
+                }
             }
         }
         moves.sort_by_key(|mv| !mv.is_promoting()); // promoting moves come first

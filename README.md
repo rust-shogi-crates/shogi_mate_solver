@@ -151,7 +151,7 @@ Eval内部では事前DF-PNと最短手順探索の間で共有する。
 
 2026-12-03のローカル測定（release、同梱 `nnue-trained.nnue`、strength=100、
 探索上限20000、`issue13-ci.jsonl` と `issue16-ordering.jsonl` の7件・5種類）:
-変更前、メモ化あり、メモ化無効を交互に各5回実行した。各回の7件合計時間の中央値は次の通り。
+1手詰めroutine導入前の `2495dd3` を基準に、変更前、メモ化あり、メモ化無効を交互に各5回実行した。各回の7件合計時間の中央値は次の通り。
 
 | 探索 | 変更前 | メモ化あり | メモ化無効 | 変更前からの短縮 |
 | --- | ---: | ---: | ---: | ---: |
@@ -161,3 +161,23 @@ Eval内部では事前DF-PNと最短手順探索の間で共有する。
 時間以外の全resultフィールドは全条件・全反復で一致し、全件正答・制限到達なし。
 Eval時間は既存harnessの定義どおり事前DF-PNを含まない。モデル読み込み時間も含まない。
 小規模fixtureでの結果であり、大きな実戦局面群で同じ改善率になるかは未検証。
+
+## 1手詰め routine
+
+`mate_solver::one_move_mate::one_move_mate_routine(&position, &checks)` は、
+`PositionWrapper::all_checks()` が生成した王手一覧を再利用し、合法な1手詰めを返す。
+玉の逃げ、盤上の応手、射線上の合駒を調べ、応手が見つかった時点で候補を棄却する。
+打ち歩詰めは除外し、離れた王手、開き王手、両王手、逆王手も扱う。
+df-pn の攻め方ノードで初期の証明数・反証数 `(1, 1)` を持つ場合に呼び出し、
+詰みなら親と詰み直後の子を置換表に記録する。手数・余り駒を評価する eval 探索は
+従来どおり候補を比較し、解答手順を復元する。
+
+```sh
+cargo test --release -p mate_solver one_move_mate
+cargo test --release -p mate_solver benchmark_one_move_mate_routine -- --ignored --nocapture
+cargo run --release -p benchmark_harness -- run --strict \
+  benchmark/issue16-ordering.jsonl benchmark/one-move-mate.jsonl
+```
+
+検証内容は [単体テストのコメント](mate_solver/src/one_move_mate.rs) を参照。
+乱数で作った局面との照合は `agrees_with_exhaustive_oracle_on_seeded_sparse_positions` に記載している。
