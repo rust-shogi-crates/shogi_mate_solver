@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use shogi_core::Move;
 
 use crate::{
@@ -158,13 +160,7 @@ pub fn order_df_pn_moves(
     if strength == 0 && !options.mode.reply_count_prior() {
         return;
     }
-    let base_accumulator = match &options.scorer {
-        _ if strength == 0 => None,
-        MoveOrderingScorer::Fixture(_) => None,
-        MoveOrderingScorer::Nnue(scorer) => {
-            Some(scorer.accumulator(&position_features(position, role)))
-        }
-    };
+    let base_accumulator = OnceCell::new();
     let mut ordered: Vec<_> = moves
         .iter()
         .copied()
@@ -185,13 +181,7 @@ pub fn order_df_pn_moves(
             let score = if strength == 0 {
                 0
             } else {
-                score_child_position(
-                    &options.scorer,
-                    base_accumulator.as_ref(),
-                    position,
-                    mv,
-                    role,
-                )
+                score_child_position(&options.scorer, &base_accumulator, position, mv, role)
             };
             (primary, score_order_key(score, role), index, mv)
         })
@@ -228,13 +218,7 @@ pub fn order_eval_moves_with_role(
         | MoveOrderingMode::NnueModelBlend(_)
         | MoveOrderingMode::NnueModelReplyCount(_) => {
             let strength = options.mode.nnue_strength();
-            let base_accumulator = match &options.scorer {
-                _ if strength == 0 => None,
-                MoveOrderingScorer::Fixture(_) => None,
-                MoveOrderingScorer::Nnue(scorer) => {
-                    Some(scorer.accumulator(&position_features(position, role)))
-                }
-            };
+            let base_accumulator = OnceCell::new();
             let mut ordered: Vec<_> = moves
                 .iter()
                 .copied()
@@ -257,13 +241,7 @@ pub fn order_eval_moves_with_role(
                     let score = if strength == 0 {
                         0
                     } else {
-                        score_child_position(
-                            &options.scorer,
-                            base_accumulator.as_ref(),
-                            position,
-                            mv,
-                            role,
-                        )
+                        score_child_position(&options.scorer, &base_accumulator, position, mv, role)
                     };
                     (primary, score_order_key(score, role), index, mv)
                 })
@@ -286,7 +264,7 @@ fn legal_reply_count(child: &PositionWrapper, parent_role: FeatureRole) -> usize
 
 fn score_child_position(
     scorer: &MoveOrderingScorer,
-    base_accumulator: Option<&NnueAccumulator>,
+    base_accumulator: &OnceCell<NnueAccumulator>,
     position: &PositionWrapper,
     mv: Move,
     role: FeatureRole,
@@ -298,12 +276,14 @@ fn score_child_position(
             scorer.score(&position_features(&child, role.flip()))
         }
         MoveOrderingScorer::Nnue(scorer) => {
-            let (removed, added) = position_feature_delta(position, mv, role);
-            scorer.score_accumulator_delta(
-                base_accumulator.expect("NNUE base accumulator"),
-                &removed,
-                &added,
-            )
+            let mut child = position.clone();
+            child.make_move(mv);
+            scorer.cached_score(child.zobrist_hash(), role.flip(), || {
+                let accumulator = base_accumulator
+                    .get_or_init(|| scorer.accumulator(&position_features(position, role)));
+                let (removed, added) = position_feature_delta(position, mv, role);
+                scorer.score_accumulator_delta(accumulator, &removed, &added)
+            })
         }
     }
 }
@@ -467,21 +447,40 @@ mod tests {
                 let scorer = NnueScorer::from_model(&model.to_text()).unwrap();
                 let expected_score = scorer.score(&first_features);
                 assert!(expected_score > scorer.score(&second_features));
-                let accumulator = scorer.accumulator(&position_features(&position, role));
+                let accumulator = OnceCell::new();
                 let options = MoveOrderingOptions {
                     mode: MoveOrderingMode::NnueModel,
                     scorer: MoveOrderingScorer::Nnue(scorer),
                 };
                 assert_eq!(
+                    score_child_position(&options.scorer, &accumulator, &position, moves[0], role),
+                    expected_score
+                );
+                // A cache hit must return the same score without building the parent accumulator.
+                let hit_accumulator = OnceCell::new();
+                assert_eq!(
                     score_child_position(
                         &options.scorer,
-                        Some(&accumulator),
+                        &hit_accumulator,
                         &position,
                         moves[0],
                         role
                     ),
                     expected_score
                 );
+                assert!(hit_accumulator.get().is_none());
+                if let MoveOrderingScorer::Nnue(scorer) = &options.scorer {
+                    assert_eq!(
+                        score_child_position(
+                            &options.scorer,
+                            &OnceCell::new(),
+                            &position,
+                            moves[0],
+                            role.flip()
+                        ),
+                        scorer.score(&position_features(&first_child, role))
+                    );
+                }
                 let expected = match role {
                     FeatureRole::Attacker => moves,
                     FeatureRole::Defender => [moves[1], moves[0]],
