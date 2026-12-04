@@ -68,6 +68,53 @@ pub type DfPnTable = Tt<(u32, u32)>;
 /// 最短手順探索用の置換表。
 pub type EvalTable = Tt<(crate::eval::value::Value, Option<shogi_core::Move>)>;
 
+/// NNUE scores for one fixed model. Owned by the search and passed by mutable reference.
+/// Clear or replace this table before using a different model.
+pub struct NnueTable {
+    size: usize,
+    table: Option<Tt<(crate::features::FeatureRole, i32)>>,
+}
+
+impl Default for NnueTable {
+    fn default() -> Self {
+        Self::new(1 << 16)
+    }
+}
+
+impl NnueTable {
+    /// Number of four-entry buckets; zero disables caching. Allocated on first use.
+    pub fn new(size: usize) -> Self {
+        assert!(size == 0 || (size >= 2 && size.is_power_of_two()));
+        Self { size, table: None }
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(table) = self.table.as_mut() {
+            table.clear();
+        }
+    }
+
+    pub(crate) fn score(
+        &mut self,
+        key: u64,
+        role: crate::features::FeatureRole,
+        compute: impl FnOnce() -> i32,
+    ) -> i32 {
+        if self.size == 0 {
+            return compute();
+        }
+        let table = self.table.get_or_insert_with(|| Tt::new(self.size));
+        if let Some((cached_role, score)) = table.fetch(key) {
+            if cached_role == role {
+                return score;
+            }
+        }
+        let score = compute();
+        table.insert(key, (role, score));
+        score
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +151,37 @@ mod tests {
         tt.insert(key, value0);
         tt.insert(key, value1);
         assert_eq!(tt.fetch(key), Some(value1))
+    }
+}
+#[cfg(test)]
+mod nnue_tests {
+    use super::*;
+    use crate::features::FeatureRole::{Attacker, Defender};
+
+    #[test]
+    fn hits_roles_clear_do_not_reuse_inapplicable_scores() {
+        let mut cache = NnueTable::new(2);
+        assert_eq!(cache.score(7, Attacker, || 11), 11);
+        assert_eq!(cache.score(7, Attacker, || panic!("cache miss")), 11);
+        assert_eq!(cache.score(7, Defender, || 22), 22);
+        assert_eq!(cache.score(7, Attacker, || 33), 33);
+        cache.clear();
+        assert_eq!(cache.score(7, Attacker, || 55), 55);
+    }
+
+    #[test]
+    fn replacement_and_disabled_cache_recompute_scores() {
+        let mut cache = NnueTable::new(2);
+        for key in [0, 2, 4, 6, 8] {
+            assert_eq!(cache.score(key, Attacker, || key as i32), key as i32);
+        }
+        assert_eq!(cache.score(6, Attacker, || 60), 60);
+        assert_eq!(
+            cache.score(0, Attacker, || panic!("unrelated entry lost")),
+            0
+        );
+        let mut disabled = NnueTable::new(0);
+        assert_eq!(disabled.score(0, Attacker, || 1), 1);
+        assert_eq!(disabled.score(0, Attacker, || 2), 2);
     }
 }

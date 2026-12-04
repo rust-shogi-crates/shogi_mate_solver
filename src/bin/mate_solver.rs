@@ -15,7 +15,7 @@ use mate_solver::move_ordering::{
 };
 use mate_solver::nnue::NnueScorer;
 use mate_solver::position_wrapper::PositionWrapper;
-use mate_solver::tt::{DfPnTable, EvalTable};
+use mate_solver::tt::{DfPnTable, EvalTable, NnueTable};
 use shogi_core::{Move, PartialPosition, Position, ToUsi};
 use shogi_usi_parser::FromUsi;
 
@@ -237,6 +237,7 @@ go
     Some(moves.to_vec())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_mate_sequence(
     df_pn: &mut DfPnTable,
     evals: &mut EvalTable,
@@ -245,6 +246,7 @@ fn find_mate_sequence(
     opts: &Opts,
     remaining_positions: &mut Option<u64>,
     position_stats: &mut PositionStats,
+    nnue: &mut NnueTable,
 ) -> Result<Vec<Move>, String> {
     let mut turn = 0;
     let mut beta = opt.plies_added_unchecked(1);
@@ -272,6 +274,7 @@ fn find_mate_sequence(
                 &mut eval_stats,
                 &mut dfpn_stats,
                 &opts.move_ordering,
+                nnue,
             )
         } else {
             evalsearch::alpha_beta_you_with_options_and_stats(
@@ -286,6 +289,7 @@ fn find_mate_sequence(
                 &mut eval_stats,
                 &mut dfpn_stats,
                 &opts.move_ordering,
+                nnue,
             )
         };
         position_stats.eval += eval_stats.positions_inspected;
@@ -315,6 +319,7 @@ fn solve_myself(
     position_stats: &mut PositionStats,
 ) -> Result<Option<Vec<Move>>, String> {
     let size = 1 << 18;
+    let mut nnue = NnueTable::default();
 
     let mut df_pn = DfPnTable::new(size);
 
@@ -330,6 +335,7 @@ fn solve_myself(
         &mut dfpn_stats,
         &opts.move_ordering,
         config,
+        &mut nnue,
     );
     position_stats.df_pn += dfpn_stats.positions_inspected;
     if dfpn_stats.limit_reached {
@@ -360,6 +366,7 @@ fn solve_myself(
         &mut eval_stats,
         &mut eval_dfpn_stats,
         &opts.move_ordering,
+        &mut nnue,
     );
     position_stats.eval += eval_stats.positions_inspected;
     position_stats.df_pn += eval_dfpn_stats.positions_inspected;
@@ -387,6 +394,7 @@ fn solve_myself(
         opts,
         &mut remaining_positions,
         position_stats,
+        &mut nnue,
     )?;
     Ok(Some(sequence))
 }

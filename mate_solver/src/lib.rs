@@ -9,7 +9,7 @@ use move_ordering::{MoveOrderingMode, MoveOrderingOptions, MoveOrderingScorer};
 use nnue::NnueScorer;
 use position_wrapper::PositionWrapper;
 use shogi_core::{Move, PartialPosition};
-use tt::{DfPnTable, EvalTable};
+use tt::{DfPnTable, EvalTable, NnueTable};
 
 pub mod df_pn;
 pub mod eval;
@@ -182,13 +182,14 @@ fn find_branches(
     move_ordering: &MoveOrderingOptions,
     memo: &mut HashMap<Vec<Move>, BranchEntry>,
     current: Vec<Move>,
+    nnue: &mut NnueTable,
 ) -> bool {
     let turn = current.len();
     if turn > opt.plies() as usize {
         return false;
     }
     if turn % 2 == 1
-        && dfpnsearch::df_pn_with_options(df_pn, position, opts.verbose, move_ordering)
+        && dfpnsearch::df_pn_with_options(df_pn, position, opts.verbose, move_ordering, nnue)
             != (u32::MAX, 0)
     {
         return false;
@@ -206,6 +207,7 @@ fn find_branches(
             &mut ctx,
             opts.verbose,
             move_ordering,
+            nnue,
         )
     } else {
         evalsearch::alpha_beta_you_with_options(
@@ -218,6 +220,7 @@ fn find_branches(
             &mut ctx,
             opts.verbose,
             move_ordering,
+            nnue,
         )
     };
     let all_moves = if turn.is_multiple_of(2) {
@@ -248,6 +251,7 @@ fn find_branches(
             move_ordering,
             memo,
             next,
+            nnue,
         ) {
             possible_next_moves.push(mv);
         }
@@ -275,6 +279,7 @@ pub fn search_with_options(
     // TODO: use wasm-timer
     let verbose = true;
     let size = 1 << 16;
+    let mut nnue = NnueTable::new(size);
 
     let mut df_pn = DfPnTable::new(size);
 
@@ -287,6 +292,7 @@ pub fn search_with_options(
         verbose,
         &mut df_pn_stats,
         &move_ordering,
+        &mut nnue,
     );
     // 不詰。
     if mate_result == (u32::MAX, 0) {
@@ -307,6 +313,7 @@ pub fn search_with_options(
         &mut eval_stats,
         &mut df_pn_stats,
         &move_ordering,
+        &mut nnue,
     );
     if verbose {
         eprintln!("! result = {:?}", result);
@@ -331,6 +338,7 @@ pub fn search_with_options(
         &move_ordering,
         &mut branches_hashmap,
         vec![],
+        &mut nnue,
     );
     let elapsed = 0.0;
     let mut branches = vec![];

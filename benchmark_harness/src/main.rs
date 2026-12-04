@@ -18,7 +18,7 @@ use mate_solver::{
     },
     nnue::NnueScorer,
     position_wrapper::PositionWrapper,
-    tt::{DfPnTable, EvalTable},
+    tt::{DfPnTable, EvalTable, NnueTable},
 };
 use serde_json::{Value as JsonValue, json};
 use shogi_core::{Move, PartialPosition, ToUsi};
@@ -262,14 +262,13 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
                     return Err(());
                 }
             };
-            let mut scorer = match NnueScorer::from_model(&text) {
+            let scorer = match NnueScorer::from_model(&text) {
                 Ok(scorer) => scorer,
                 Err(error) => {
                     eprintln!("parse NNUE model {path}: {error}");
                     return Err(());
                 }
             };
-            scorer.set_cache_size(nnue_cache_size);
             MoveOrderingOptions {
                 mode: MoveOrderingMode::nnue_model_with_strength(nnue_strength.unwrap_or(100))
                     .map(|mode| {
@@ -334,8 +333,13 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
                     continue;
                 }
             };
-            if let Err(message) = evaluate_position(&record, verbose, &move_ordering, max_positions)
-            {
+            if let Err(message) = evaluate_position(
+                &record,
+                verbose,
+                &move_ordering,
+                max_positions,
+                nnue_cache_size,
+            ) {
                 emit_error(&input, line_number, "evaluate", message, &raw_line);
                 failed = true;
             }
@@ -403,11 +407,26 @@ fn evaluate_position(
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
     max_positions: Option<u64>,
+    nnue_cache_size: usize,
 ) -> Result<(), String> {
     let position = PartialPosition::from_usi(&format!("sfen {}", record.sfen))
         .map_err(|error| format!("invalid SFEN: {error:?}"))?;
-    evaluate_df_pn(record, &position, verbose, move_ordering, max_positions);
-    evaluate_eval(record, &position, verbose, move_ordering, max_positions);
+    evaluate_df_pn(
+        record,
+        &position,
+        verbose,
+        move_ordering,
+        max_positions,
+        nnue_cache_size,
+    );
+    evaluate_eval(
+        record,
+        &position,
+        verbose,
+        move_ordering,
+        max_positions,
+        nnue_cache_size,
+    );
     Ok(())
 }
 
@@ -441,14 +460,13 @@ fn evaluate_df_pn(
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
     max_positions: Option<u64>,
+    nnue_cache_size: usize,
 ) {
-    if let MoveOrderingScorer::Nnue(scorer) = &move_ordering.scorer {
-        scorer.clear_cache();
-    }
+    let mut nnue = NnueTable::new(nnue_cache_size);
     let mut df_pn = DfPnTable::new(TABLE_SIZE);
     let mut stats = dfpnsearch::SearchStats::default();
     let wrapped = PositionWrapper::new(position.clone());
-    let ordered_root_moves = ordered_df_pn_root_moves(&wrapped, move_ordering);
+    let ordered_root_moves = ordered_df_pn_root_moves(&wrapped, move_ordering, &mut nnue);
     let root_candidate_moves = ordered_root_moves.len() as u64;
     let started = Instant::now();
     let config = max_positions.map_or_else(SearchConfig::default, SearchConfig::with_max_positions);
@@ -459,6 +477,7 @@ fn evaluate_df_pn(
         &mut stats,
         move_ordering,
         config,
+        &mut nnue,
     );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let resolution = df_pn_resolution(proof_number, disproof_number, stats.limit_reached);
@@ -504,10 +523,9 @@ fn evaluate_eval(
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
     max_positions: Option<u64>,
+    nnue_cache_size: usize,
 ) {
-    if let MoveOrderingScorer::Nnue(scorer) = &move_ordering.scorer {
-        scorer.clear_cache();
-    }
+    let mut nnue = NnueTable::new(nnue_cache_size);
     let mut df_pn = DfPnTable::new(TABLE_SIZE);
     let mut eval = EvalTable::new(TABLE_SIZE);
     let mut seed_stats = dfpnsearch::SearchStats::default();
@@ -521,8 +539,9 @@ fn evaluate_eval(
         &mut seed_stats,
         move_ordering,
         config,
+        &mut nnue,
     );
-    let ordered_root_moves = ordered_eval_root_moves(&wrapped, &df_pn, move_ordering);
+    let ordered_root_moves = ordered_eval_root_moves(&wrapped, &df_pn, move_ordering, &mut nnue);
     let root_candidate_moves = ordered_root_moves.len() as u64;
     let mut df_pn_stats = dfpnsearch::SearchStats::default();
     let started = Instant::now();
@@ -539,6 +558,7 @@ fn evaluate_eval(
         &mut eval_stats,
         &mut df_pn_stats,
         move_ordering,
+        &mut nnue,
     );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let limit_reached =
@@ -597,9 +617,16 @@ struct RootOrderingResult {
 fn ordered_df_pn_root_moves(
     position: &PositionWrapper,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> Vec<Move> {
     let mut moves = position.all_checks();
-    order_df_pn_moves(&mut moves, position, FeatureRole::Attacker, move_ordering);
+    order_df_pn_moves(
+        &mut moves,
+        position,
+        FeatureRole::Attacker,
+        move_ordering,
+        nnue,
+    );
     moves
 }
 
@@ -607,6 +634,7 @@ fn ordered_eval_root_moves(
     position: &PositionWrapper,
     df_pn: &DfPnTable,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> Vec<Move> {
     let mut moves = position.all_checks();
     order_eval_moves_with_role(
@@ -615,6 +643,7 @@ fn ordered_eval_root_moves(
         df_pn,
         FeatureRole::Attacker,
         move_ordering,
+        nnue,
     );
     moves
 }

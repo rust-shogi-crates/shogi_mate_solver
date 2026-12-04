@@ -6,7 +6,7 @@ use crate::{
     features::{position_feature_delta, position_features, FeatureId, FeatureRole},
     nnue::{NnueAccumulator, NnueScorer},
     position_wrapper::PositionWrapper,
-    tt::DfPnTable,
+    tt::{DfPnTable, NnueTable},
 };
 
 pub trait FeatureScorer {
@@ -147,6 +147,7 @@ pub fn order_df_pn_moves(
     position: &PositionWrapper,
     role: FeatureRole,
     options: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) {
     if moves.len() < 2 {
         return;
@@ -181,7 +182,7 @@ pub fn order_df_pn_moves(
             let score = if strength == 0 {
                 0
             } else {
-                score_child_position(&options.scorer, &base_accumulator, position, mv, role)
+                score_child_position(&options.scorer, &base_accumulator, position, mv, role, nnue)
             };
             (primary, score_order_key(score, role), index, mv)
         })
@@ -198,6 +199,7 @@ pub fn order_eval_moves_with_role(
     df_pn: &DfPnTable,
     role: FeatureRole,
     options: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) {
     if moves.len() < 2 {
         return;
@@ -241,7 +243,14 @@ pub fn order_eval_moves_with_role(
                     let score = if strength == 0 {
                         0
                     } else {
-                        score_child_position(&options.scorer, &base_accumulator, position, mv, role)
+                        score_child_position(
+                            &options.scorer,
+                            &base_accumulator,
+                            position,
+                            mv,
+                            role,
+                            nnue,
+                        )
                     };
                     (primary, score_order_key(score, role), index, mv)
                 })
@@ -268,6 +277,7 @@ fn score_child_position(
     position: &PositionWrapper,
     mv: Move,
     role: FeatureRole,
+    nnue: &mut NnueTable,
 ) -> i32 {
     match scorer {
         MoveOrderingScorer::Fixture(scorer) => {
@@ -278,7 +288,7 @@ fn score_child_position(
         MoveOrderingScorer::Nnue(scorer) => {
             let mut child = position.clone();
             child.make_move(mv);
-            scorer.cached_score(child.zobrist_hash(), role.flip(), || {
+            nnue.score(child.zobrist_hash(), role.flip(), || {
                 let accumulator = base_accumulator
                     .get_or_init(|| scorer.accumulator(&position_features(position, role)));
                 let (removed, added) = position_feature_delta(position, mv, role);
@@ -357,15 +367,35 @@ mod tests {
                 ..MoveOrderingOptions::default()
             };
             let mut moves = [other, terminal];
-            order_df_pn_moves(&mut moves, &position, role, &options);
+            order_df_pn_moves(
+                &mut moves,
+                &position,
+                role,
+                &options,
+                &mut NnueTable::default(),
+            );
             assert_eq!(moves, [terminal, other]);
             let mut table = DfPnTable::new(16);
             moves = [other, terminal];
-            order_eval_moves_with_role(&mut moves, &position, &table, role, &options);
+            order_eval_moves_with_role(
+                &mut moves,
+                &position,
+                &table,
+                role,
+                &options,
+                &mut NnueTable::default(),
+            );
             assert_eq!(moves, [terminal, other]);
             table.insert(other_child.zobrist_hash(), (1, 2));
             table.insert(terminal_child.zobrist_hash(), (1, 8));
-            order_eval_moves_with_role(&mut moves, &position, &table, role, &options);
+            order_eval_moves_with_role(
+                &mut moves,
+                &position,
+                &table,
+                role,
+                &options,
+                &mut NnueTable::default(),
+            );
             assert_eq!(moves, [other, terminal]);
         }
     }
@@ -403,6 +433,7 @@ mod tests {
 
     #[test]
     fn trained_ordering_uses_child_role_and_parent_objective_for_both_colors() {
+        let mut nnue = NnueTable::default();
         for (side, piece) in [("b", "R"), ("w", "r")] {
             let position = PositionWrapper::new(
                 PartialPosition::from_usi(&format!(
@@ -444,6 +475,7 @@ mod tests {
                     },
                     vec![2; crate::nnue::parse::DEEP_INPUTS],
                 );
+                nnue.clear();
                 let scorer = NnueScorer::from_model(&model.to_text()).unwrap();
                 let expected_score = scorer.score(&first_features);
                 assert!(expected_score > scorer.score(&second_features));
@@ -453,7 +485,14 @@ mod tests {
                     scorer: MoveOrderingScorer::Nnue(scorer),
                 };
                 assert_eq!(
-                    score_child_position(&options.scorer, &accumulator, &position, moves[0], role),
+                    score_child_position(
+                        &options.scorer,
+                        &accumulator,
+                        &position,
+                        moves[0],
+                        role,
+                        &mut nnue,
+                    ),
                     expected_score
                 );
                 // A cache hit must return the same score without building the parent accumulator.
@@ -464,7 +503,8 @@ mod tests {
                         &hit_accumulator,
                         &position,
                         moves[0],
-                        role
+                        role,
+                        &mut nnue,
                     ),
                     expected_score
                 );
@@ -476,7 +516,8 @@ mod tests {
                             &OnceCell::new(),
                             &position,
                             moves[0],
-                            role.flip()
+                            role.flip(),
+                            &mut nnue,
                         ),
                         scorer.score(&position_features(&first_child, role))
                     );
@@ -486,7 +527,7 @@ mod tests {
                     FeatureRole::Defender => [moves[1], moves[0]],
                 };
                 let mut ordered = moves;
-                order_df_pn_moves(&mut ordered, &position, role, &options);
+                order_df_pn_moves(&mut ordered, &position, role, &options, &mut nnue);
                 assert_eq!(ordered, expected);
                 ordered = moves;
                 order_eval_moves_with_role(
@@ -495,6 +536,7 @@ mod tests {
                     &DfPnTable::new(16),
                     role,
                     &options,
+                    &mut nnue,
                 );
                 assert_eq!(ordered, expected);
             }
@@ -557,14 +599,26 @@ mod tests {
                     ),
                 };
                 let mut ordered = moves;
-                order_df_pn_moves(&mut ordered, &position, role, &options);
+                order_df_pn_moves(
+                    &mut ordered,
+                    &position,
+                    role,
+                    &options,
+                    &mut NnueTable::default(),
+                );
                 assert_eq!(ordered, [moves[1], moves[0], moves[2]]);
                 options.scorer = MoveOrderingScorer::Nnue(
                     NnueScorer::from_model(&crate::nnue::parse::DeepModel::empty().to_text())
                         .unwrap(),
                 );
                 let mut tied = [moves[2], moves[1], moves[0]];
-                order_df_pn_moves(&mut tied, &position, role, &options);
+                order_df_pn_moves(
+                    &mut tied,
+                    &position,
+                    role,
+                    &options,
+                    &mut NnueTable::default(),
+                );
                 assert_eq!(
                     tied,
                     [moves[2], moves[1], moves[0]],
@@ -595,6 +649,7 @@ mod tests {
             &position,
             FeatureRole::Attacker,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert_eq!(moves, [normal, drop]);
@@ -629,6 +684,7 @@ mod tests {
             &df_pn,
             FeatureRole::Attacker,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert_eq!(moves, [second, first]);
@@ -655,7 +711,13 @@ mod tests {
             scorer: MoveOrderingScorer::Fixture(FixtureScorer::default()),
         };
 
-        order_df_pn_moves(&mut moves, &position, FeatureRole::Attacker, &options);
+        order_df_pn_moves(
+            &mut moves,
+            &position,
+            FeatureRole::Attacker,
+            &options,
+            &mut NnueTable::default(),
+        );
 
         assert_eq!(moves, [preferred, other]);
     }
@@ -681,7 +743,13 @@ mod tests {
             scorer: MoveOrderingScorer::Nnue(NnueScorer::default()),
         };
 
-        order_df_pn_moves(&mut moves, &position, FeatureRole::Attacker, &options);
+        order_df_pn_moves(
+            &mut moves,
+            &position,
+            FeatureRole::Attacker,
+            &options,
+            &mut NnueTable::default(),
+        );
 
         let scorer = match &options.scorer {
             MoveOrderingScorer::Nnue(scorer) => scorer,
