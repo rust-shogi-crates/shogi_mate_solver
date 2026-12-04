@@ -2,7 +2,7 @@ use crate::{
     features::FeatureRole,
     move_ordering::{order_eval_moves_with_role, MoveOrderingOptions},
     position_wrapper::{Key, PositionWrapper},
-    tt::{DfPnTable, EvalTable},
+    tt::{DfPnTable, EvalTable, NnueTable},
     SearchConfig,
 };
 use shogi_core::{Hand, Move, PartialPosition, Piece, ToUsi};
@@ -82,6 +82,7 @@ pub fn search(
         evals,
         verbose,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -91,6 +92,7 @@ pub fn search_with_options(
     evals: &mut EvalTable,
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> Value {
     search_with_options_and_stats(
         position,
@@ -100,6 +102,7 @@ pub fn search_with_options(
         &mut SearchStats::default(),
         &mut crate::df_pn::search::SearchStats::default(),
         move_ordering,
+        nnue,
     )
 }
 
@@ -119,9 +122,11 @@ pub fn search_with_stats(
         stats,
         df_pn_stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn search_with_options_and_stats(
     position: &PartialPosition,
     df_pn: &mut DfPnTable,
@@ -130,6 +135,7 @@ pub fn search_with_options_and_stats(
     stats: &mut SearchStats,
     df_pn_stats: &mut crate::df_pn::search::SearchStats,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> Value {
     alpha_beta_me_with_options_and_stats(
         &PositionWrapper::new(position.clone()),
@@ -143,6 +149,7 @@ pub fn search_with_options_and_stats(
         stats,
         df_pn_stats,
         move_ordering,
+        nnue,
     )
     .0
 }
@@ -169,6 +176,7 @@ pub fn alpha_beta_me(
         ctx,
         verbose,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -183,6 +191,7 @@ pub fn alpha_beta_me_with_options(
     ctx: &mut SearchCtx,
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (Value, Option<Move>) {
     alpha_beta_me_with_options_and_stats(
         position,
@@ -196,6 +205,7 @@ pub fn alpha_beta_me_with_options(
         &mut SearchStats::default(),
         &mut crate::df_pn::search::SearchStats::default(),
         move_ordering,
+        nnue,
     )
 }
 
@@ -225,6 +235,7 @@ pub fn alpha_beta_me_with_stats(
         stats,
         df_pn_stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -242,6 +253,7 @@ pub fn alpha_beta_me_with_options_and_stats(
     stats: &mut SearchStats,
     df_pn_stats: &mut crate::df_pn::search::SearchStats,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (Value, Option<Move>) {
     if ctx.check_limits(
         stats
@@ -276,6 +288,7 @@ pub fn alpha_beta_me_with_options_and_stats(
             verbose,
             df_pn_stats,
             move_ordering,
+            nnue,
         );
         if df_pn_stats.limit_reached {
             return (Value::INF, None);
@@ -315,6 +328,7 @@ pub fn alpha_beta_me_with_options_and_stats(
         df_pn,
         FeatureRole::Attacker,
         move_ordering,
+        nnue,
     );
 
     let mut best = None;
@@ -344,6 +358,7 @@ pub fn alpha_beta_me_with_options_and_stats(
             stats,
             df_pn_stats,
             move_ordering,
+            nnue,
         )
         .0;
         ctx.pop();
@@ -402,6 +417,7 @@ pub fn alpha_beta_you(
         ctx,
         verbose,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -416,6 +432,7 @@ pub fn alpha_beta_you_with_options(
     ctx: &mut SearchCtx,
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (Value, Option<Move>) {
     alpha_beta_you_with_options_and_stats(
         position,
@@ -429,6 +446,7 @@ pub fn alpha_beta_you_with_options(
         &mut SearchStats::default(),
         &mut crate::df_pn::search::SearchStats::default(),
         move_ordering,
+        nnue,
     )
 }
 
@@ -458,6 +476,7 @@ pub fn alpha_beta_you_with_stats(
         stats,
         df_pn_stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -475,6 +494,7 @@ pub fn alpha_beta_you_with_options_and_stats(
     stats: &mut SearchStats,
     df_pn_stats: &mut crate::df_pn::search::SearchStats,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (Value, Option<Move>) {
     if ctx.check_limits(
         stats
@@ -539,6 +559,7 @@ pub fn alpha_beta_you_with_options_and_stats(
         df_pn,
         FeatureRole::Defender,
         move_ordering,
+        nnue,
     );
 
     let mut best = None;
@@ -569,6 +590,7 @@ pub fn alpha_beta_you_with_options_and_stats(
             stats,
             df_pn_stats,
             move_ordering,
+            nnue,
         )
         .0;
         ctx.pop();
@@ -630,6 +652,7 @@ mod tests {
             &mut eval_stats,
             &mut df_pn_stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert!(eval_stats.limit_reached || df_pn_stats.limit_reached);

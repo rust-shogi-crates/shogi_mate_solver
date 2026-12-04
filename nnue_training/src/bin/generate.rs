@@ -11,7 +11,7 @@ use mate_solver::{
     features::FeatureRole,
     move_ordering::MoveOrderingOptions,
     position_wrapper::PositionWrapper,
-    tt::{DfPnTable, EvalTable},
+    tt::{DfPnTable, EvalTable, NnueTable},
 };
 use serde::{Deserialize, Serialize};
 use shogi_core::PartialPosition;
@@ -296,6 +296,7 @@ fn label_position(
                 false,
                 &mut stats,
                 &MoveOrderingOptions::default(),
+                &mut NnueTable::default(),
             );
             if stats.limit_reached || state.check_timeout() {
                 state.limit_reached = true;
@@ -332,6 +333,7 @@ fn label_position(
                     &mut eval_stats,
                     &mut dfpn_stats,
                     &MoveOrderingOptions::default(),
+                    &mut NnueTable::default(),
                 ),
                 FeatureRole::Defender => evalsearch::alpha_beta_you_with_options_and_stats(
                     position,
@@ -345,6 +347,7 @@ fn label_position(
                     &mut eval_stats,
                     &mut dfpn_stats,
                     &MoveOrderingOptions::default(),
+                    &mut NnueTable::default(),
                 ),
                 _ => return Err("unsupported feature role".to_owned()),
             };

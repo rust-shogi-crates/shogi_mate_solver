@@ -5,7 +5,7 @@ use mate_solver::{
     features::{FeatureRole, position_features},
     move_ordering::MoveOrderingOptions,
     position_wrapper::PositionWrapper,
-    tt::DfPnTable,
+    tt::{DfPnTable, NnueTable},
 };
 use serde_json::json;
 use shogi_core::{PartialPosition, ToUsi};
@@ -114,6 +114,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 &mut stats,
                 &MoveOrderingOptions::default(),
+                &mut NnueTable::default(),
             );
             let label = resolved_label(child_role, result, stats.limit_reached);
             let features: Vec<_> = position_features(&child, child_role)
