@@ -4,7 +4,7 @@ use crate::{
     features::FeatureRole,
     move_ordering::{order_df_pn_moves, MoveOrderingOptions},
     position_wrapper::{Key, PositionWrapper},
-    tt::DfPnTable,
+    tt::{DfPnTable, NnueTable},
     SearchConfig,
 };
 use shogi_core::{Move, Square};
@@ -79,7 +79,13 @@ impl core::fmt::Debug for SearchCtx {
 
 // ルートでの反復深化
 pub fn df_pn(dfpn_tbl: &mut DfPnTable, position: &PositionWrapper, verbose: bool) -> (u32, u32) {
-    df_pn_with_options(dfpn_tbl, position, verbose, &MoveOrderingOptions::default())
+    df_pn_with_options(
+        dfpn_tbl,
+        position,
+        verbose,
+        &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
+    )
 }
 
 pub fn df_pn_with_options(
@@ -87,6 +93,7 @@ pub fn df_pn_with_options(
     position: &PositionWrapper,
     verbose: bool,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (u32, u32) {
     df_pn_with_options_and_stats(
         dfpn_tbl,
@@ -94,6 +101,7 @@ pub fn df_pn_with_options(
         verbose,
         &mut SearchStats::default(),
         move_ordering,
+        nnue,
     )
 }
 
@@ -110,6 +118,7 @@ pub fn df_pn_with_stats(
         verbose,
         stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -119,6 +128,7 @@ pub fn df_pn_with_options_and_stats(
     verbose: bool,
     stats: &mut SearchStats,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (u32, u32) {
     df_pn_with_config_and_options_and_stats(
         dfpn_tbl,
@@ -127,6 +137,7 @@ pub fn df_pn_with_options_and_stats(
         stats,
         move_ordering,
         SearchConfig::default(),
+        nnue,
     )
 }
 
@@ -137,6 +148,7 @@ pub fn df_pn_with_config_and_options_and_stats(
     stats: &mut SearchStats,
     move_ordering: &MoveOrderingOptions,
     config: SearchConfig,
+    nnue: &mut NnueTable,
 ) -> (u32, u32) {
     let (phi_now, delta_now) = mid_with_options_and_stats(
         dfpn_tbl,
@@ -148,6 +160,7 @@ pub fn df_pn_with_config_and_options_and_stats(
         verbose,
         stats,
         move_ordering,
+        nnue,
     );
     if stats.limit_reached {
         return (phi_now, delta_now);
@@ -166,6 +179,7 @@ pub fn df_pn_with_config_and_options_and_stats(
             verbose,
             stats,
             move_ordering,
+            nnue,
         );
     }
     (phi_now, delta_now)
@@ -192,6 +206,7 @@ pub fn mid(
         verbose,
         &mut SearchStats::default(),
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -217,6 +232,7 @@ pub fn mid_with_stats(
         verbose,
         stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     )
 }
 
@@ -232,6 +248,7 @@ pub fn mid_with_options_and_stats(
     verbose: bool,
     stats: &mut SearchStats,
     move_ordering: &MoveOrderingOptions,
+    nnue: &mut NnueTable,
 ) -> (u32, u32) {
     if ctx.check_limits(stats.positions_inspected) {
         stats.limit_reached = true;
@@ -288,7 +305,7 @@ pub fn mid_with_options_and_stats(
         NodeKind::Or => FeatureRole::Attacker,
         NodeKind::And => FeatureRole::Defender,
     };
-    order_df_pn_moves(&mut moves, position, role, move_ordering);
+    order_df_pn_moves(&mut moves, position, role, move_ordering, nnue);
     let mut children = vec![];
     for mv in moves {
         let mut cp = position.clone();
@@ -359,6 +376,7 @@ pub fn mid_with_options_and_stats(
             verbose,
             stats,
             move_ordering,
+            nnue,
         );
         ctx.pop();
         if stats.limit_reached {
@@ -484,6 +502,7 @@ mod tests {
             &mut stats,
             &MoveOrderingOptions::default(),
             SearchConfig::with_max_positions(1),
+            &mut NnueTable::default(),
         );
         assert_ne!(result, (0, u32::MAX));
         assert!(stats.limit_reached);
@@ -580,6 +599,7 @@ mod tests {
                         verbose,
                         &mut stats,
                         &MoveOrderingOptions::default(),
+                        &mut NnueTable::default(),
                     );
                     assert_eq!(result, (7, 9));
                     assert_eq!(stats.positions_inspected, 1);
@@ -625,6 +645,7 @@ mod tests {
             false,
             &mut stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert_eq!(result, (u32::MAX - 1, u32::MAX - 1));
@@ -650,6 +671,7 @@ mod tests {
             false,
             &mut stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert_eq!(result, (u32::MAX - 1, u32::MAX - 1));
@@ -677,6 +699,7 @@ mod tests {
             false,
             &mut stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
 
         assert_eq!(result, (u32::MAX - 1, u32::MAX - 1));

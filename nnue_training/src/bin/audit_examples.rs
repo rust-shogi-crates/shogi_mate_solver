@@ -1,7 +1,11 @@
 //! Recheck labels without treating an incomplete DF-PN search as non-mate.
 use mate_solver::{
-    SearchConfig, df_pn::search as dfpnsearch, features::FeatureRole,
-    move_ordering::MoveOrderingOptions, position_wrapper::PositionWrapper, tt::DfPnTable,
+    SearchConfig,
+    df_pn::search as dfpnsearch,
+    features::FeatureRole,
+    move_ordering::MoveOrderingOptions,
+    position_wrapper::PositionWrapper,
+    tt::{DfPnTable, NnueTable},
 };
 use shogi_core::PartialPosition;
 use shogi_usi_parser::FromUsi;
@@ -65,6 +69,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             false,
             &mut stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
         count += 1;
         if stats.limit_reached || (result.0 != 0 && result.1 != 0) {
