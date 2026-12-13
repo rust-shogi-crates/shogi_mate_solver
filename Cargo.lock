@@ -393,7 +393,7 @@ checksum = "3d0a7de4ff7c66bf0b6346bda1d530c94a496f8aa3317938923886c58191aa14"
 [[package]]
 name = "shogi_legality_lite"
 version = "0.1.3"
-source = "git+https://github.com/rust-shogi-crates/shogi_legality_lite?rev=78bdf325c25bdf89406672a280ad0c518c98bb25#78bdf325c25bdf89406672a280ad0c518c98bb25"
+source = "git+https://github.com/rust-shogi-crates/shogi_legality_lite?rev=7e513b6de148daadb8d9a4dd39c97ded35bc0c81#7e513b6de148daadb8d9a4dd39c97ded35bc0c81"
 dependencies = [
  "shogi_core",
 ]
