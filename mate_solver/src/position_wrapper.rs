@@ -26,20 +26,24 @@ impl PositionWrapper {
         // independently without that recursive path.
         let side = self.inner.side_to_move();
         let mut moves = Vec::new();
-        for from in Square::all() {
-            if !self.inner.player_bitboard(side).contains(from) {
-                continue;
-            }
-            for to in shogi_legality_lite::normal_from_candidates(&self.inner, from) {
-                for promote in [false, true] {
-                    let mv = Move::Normal { from, to, promote };
-                    if !shogi_legality_lite::is_legal_partial_lite(&self.inner, mv) {
-                        continue;
-                    }
-                    let mut next = self.inner.clone();
-                    next.make_move(mv);
-                    if shogi_legality_lite::is_in_check_partial_lite(&next) {
-                        moves.push(mv);
+        // Reject invalid starting positions just as is_legal_partial_lite does.
+        if shogi_legality_lite::prelegality::will_king_be_captured(&self.inner) != Some(true) {
+            for from in self.inner.player_bitboard(side) {
+                // The candidate generator already checks our king's safety.
+                // Promotion changes the piece's attacks but not its occupancy,
+                // so only the legality of each promotion choice remains to check.
+                for to in shogi_legality_lite::normal_from_candidates(&self.inner, from) {
+                    for promote in [false, true] {
+                        let mv = Move::Normal { from, to, promote };
+                        if !shogi_legality_lite::prelegality::is_valid(&self.inner, mv) {
+                            continue;
+                        }
+                        let mut next = self.inner.clone();
+                        if next.make_move(mv).is_some()
+                            && shogi_legality_lite::is_in_check_partial_lite(&next)
+                        {
+                            moves.push(mv);
+                        }
                     }
                 }
             }
@@ -217,6 +221,42 @@ const COLOR_HASH: Key = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_checks_match_exhaustive_legality_in_generation_order() {
+        use shogi_usi_parser::FromUsi;
+
+        for sfen in [
+            "4k4/9/9/5B3/9/9/9/9/4K4 b - 1",   // optional promotion
+            "3k5/4P4/9/9/9/9/9/9/4K4 b - 1",   // mandatory promotion
+            "4r4/9/9/9/9/9/4G1k2/9/4K4 b - 1", // pinned gold
+            "4r4/9/9/9/9/9/3G1k3/9/4K4 b - 1", // in check
+            "4k4/9/9/9/9/5b3/9/9/4K4 w - 1",   // white to move
+            "4k4/4R4/9/9/9/9/9/9/4K4 b - 1",   // opponent already in check
+        ] {
+            let position = PartialPosition::from_usi(&format!("sfen {sfen}")).unwrap();
+            let mut expected = Vec::new();
+            for promote in [true, false] {
+                for from in Square::all() {
+                    for to in Square::all() {
+                        let mv = Move::Normal { from, to, promote };
+                        if shogi_legality_lite::is_legal_partial_lite(&position, mv) {
+                            let mut child = position.clone();
+                            child.make_move(mv).unwrap();
+                            if shogi_legality_lite::is_in_check_partial_lite(&child) {
+                                expected.push(mv);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                PositionWrapper::new(position).all_checks(),
+                expected,
+                "{sfen}"
+            );
+        }
+    }
 
     #[test]
     fn empty_hash() {
