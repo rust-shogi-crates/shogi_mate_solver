@@ -238,12 +238,8 @@ pub fn position_feature_delta(
     } else {
         match mv {
             Move::Normal { from, to, .. } => {
-                // Preserve the order of Square::all() in the returned deltas.
-                let mut squares = [from, to];
-                squares.sort_unstable_by_key(|sq| sq.array_index());
-                for square in squares {
-                    compare_square(square);
-                }
+                compare_square(from);
+                compare_square(to);
             }
             Move::Drop { to, .. } => compare_square(to),
         }
