@@ -21,7 +21,7 @@ struct FeatureWeight {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NnueScorer {
     deep_model: Option<parse::DeepModel>,
-    deep_feature_weights: Option<Arc<BTreeMap<u32, Vec<i64>>>>,
+    deep_feature_weights: Option<Arc<ProjectedWeights>>,
     hidden_bias: [i32; HIDDEN_UNITS],
     feature_weights: Box<[FeatureWeight; MAX_FEATURE_WEIGHTS]>,
     feature_count: usize,
@@ -157,7 +157,7 @@ impl NnueScorer {
         if let Some(weights) = self
             .deep_feature_weights
             .as_ref()
-            .and_then(|weights| weights.get(&feature.0))
+            .and_then(|weights| weights.get(feature.0))
         {
             for (value, weight) in layer1.iter_mut().zip(weights) {
                 *value += i64::from(sign) * *weight;
@@ -231,26 +231,51 @@ fn dense_relu(input: &[i64], weights: &[i32], bias: &[i32], input_width: usize) 
         .collect()
 }
 
-fn project_feature_weights(model: &parse::DeepModel) -> BTreeMap<u32, Vec<i64>> {
-    model
-        .input_weights
-        .iter()
-        .map(|(&feature, input_weights)| {
-            let projected = (0..parse::DEEP_HIDDEN_1)
-                .map(|row| {
-                    let start = row * parse::DEEP_INPUTS;
-                    input_weights
-                        .iter()
-                        .zip(&model.layer1_weights[start..start + parse::DEEP_INPUTS])
-                        .map(|(input_weight, layer_weight)| {
-                            i64::from(*input_weight) * i64::from(*layer_weight)
-                        })
-                        .sum()
+// All current board and hand IDs fit in 15 bits. Models can also contain
+// arbitrary u32 IDs, so bound the direct index independently of model input.
+const DIRECT_LIMIT: usize = 1 << 15;
+type Projection = [i64; parse::DEEP_HIDDEN_1];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProjectedWeights {
+    direct: Vec<Option<Box<Projection>>>,
+    sparse: BTreeMap<u32, Box<Projection>>,
+}
+
+impl ProjectedWeights {
+    fn get(&self, id: u32) -> Option<&Projection> {
+        if (id as usize) < DIRECT_LIMIT {
+            self.direct.get(id as usize)?.as_deref()
+        } else {
+            self.sparse.get(&id).map(Box::as_ref)
+        }
+    }
+}
+
+fn project_feature_weights(model: &parse::DeepModel) -> ProjectedWeights {
+    let mut direct = Vec::new();
+    let mut sparse = BTreeMap::new();
+    for (&feature, input_weights) in &model.input_weights {
+        let projected = Box::new(std::array::from_fn(|row| {
+            let start = row * parse::DEEP_INPUTS;
+            input_weights
+                .iter()
+                .zip(&model.layer1_weights[start..start + parse::DEEP_INPUTS])
+                .map(|(input_weight, layer_weight)| {
+                    i64::from(*input_weight) * i64::from(*layer_weight)
                 })
-                .collect();
-            (feature, projected)
-        })
-        .collect()
+                .sum()
+        }));
+        let index = feature as usize;
+        if index < DIRECT_LIMIT {
+            // BTreeMap iterates in ascending feature order.
+            direct.resize_with(index, || None);
+            direct.push(Some(projected));
+        } else {
+            sparse.insert(feature, projected);
+        }
+    }
+    ProjectedWeights { direct, sparse }
 }
 
 fn score_fixture_hidden(
@@ -275,6 +300,29 @@ fn clamp_i64_to_i32(value: i64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_weights_preserve_gaps_and_large_feature_ids() {
+        let mut model = parse::DeepModel::empty();
+        let limit = DIRECT_LIMIT as u32;
+        for (id, weight) in [(0, 1), (limit - 1, 2), (limit, 3), (u32::MAX, 4)] {
+            let mut inputs = vec![0; parse::DEEP_INPUTS];
+            inputs[0] = weight;
+            model.input_weights.insert(id, inputs);
+        }
+        let scorer = NnueScorer::from_model(&model.to_text()).unwrap();
+        let base = scorer.score(&[]);
+        for (id, delta) in [
+            (0, 1),
+            (1, 0),
+            (limit - 1, 2),
+            (limit, 3),
+            (limit + 1, 0),
+            (u32::MAX, 4),
+        ] {
+            assert_eq!(scorer.score(&[FeatureId(id)]), base + delta);
+        }
+    }
 
     #[test]
     fn deep_inference_applies_relu_before_second_layer() {
