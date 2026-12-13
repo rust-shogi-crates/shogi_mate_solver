@@ -65,7 +65,7 @@ impl FeatureRole {
 // Normalize the defender to White, then place its king on files 1..=5.
 // On file 5 (or without a king), use board lexicographic order to break
 // the mirror tie so every horizontally mirrored position shares features.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Frame {
     rotate: bool,
     mirror: bool,
@@ -176,8 +176,8 @@ pub fn position_features(position: &PositionWrapper, role: FeatureRole) -> Vec<F
 /// Returns the feature IDs removed from and added to `position` by `mv`.
 ///
 /// `role` describes the parent side to move; the child has the opposite role.
-/// Board features are compared square-by-square in O(81), including changes
-/// to the defending king's square.
+/// Only the move's endpoints change unless the defending king or the
+/// canonical frame changes, in which case all board features are compared.
 pub fn position_feature_delta(
     position: &PositionWrapper,
     mv: Move,
@@ -221,13 +221,28 @@ pub fn position_feature_delta(
             .king_position(child_king)
             .map(|k| king_square_feature(child_frame.square(k))),
     );
-    for square in Square::all() {
+    let mut compare_square = |square| {
         push_changed(
             &mut removed,
             &mut added,
             board_feature(parent_inner, square, parent_king, parent_frame),
             board_feature(child_inner, square, child_king, child_frame),
         );
+    };
+    if parent_frame != child_frame
+        || parent_inner.king_position(parent_king) != child_inner.king_position(child_king)
+    {
+        for square in Square::all() {
+            compare_square(square);
+        }
+    } else {
+        match mv {
+            Move::Normal { from, to, .. } => {
+                compare_square(from);
+                compare_square(to);
+            }
+            Move::Drop { to, .. } => compare_square(to),
+        }
     }
 
     for color in Color::all() {
