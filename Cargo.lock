@@ -392,8 +392,9 @@ checksum = "3d0a7de4ff7c66bf0b6346bda1d530c94a496f8aa3317938923886c58191aa14"
 
 [[package]]
 name = "shogi_legality_lite"
-version = "0.1.3"
-source = "git+https://github.com/rust-shogi-crates/shogi_legality_lite?rev=7e513b6de148daadb8d9a4dd39c97ded35bc0c81#7e513b6de148daadb8d9a4dd39c97ded35bc0c81"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792f9fdce198e0049390d9d7eca28c62a30ea511684df4ec3ab46c7458fd401e"
 dependencies = [
  "shogi_core",
 ]
