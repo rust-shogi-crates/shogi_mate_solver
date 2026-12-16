@@ -8,8 +8,12 @@ use std::{
 };
 
 use mate_solver::{
-    SearchConfig, df_pn::search as dfpnsearch, features::FeatureRole,
-    move_ordering::MoveOrderingOptions, position_wrapper::PositionWrapper, tt::DfPnTable,
+    SearchConfig,
+    df_pn::search as dfpnsearch,
+    features::FeatureRole,
+    move_ordering::MoveOrderingOptions,
+    position_wrapper::PositionWrapper,
+    tt::{DfPnTable, NnueTable},
 };
 use serde::Serialize;
 use shogi_core::{Move, PartialPosition, ToUsi};
@@ -555,6 +559,7 @@ fn classify(
         false,
         &mut stats,
         &MoveOrderingOptions::default(),
+        &mut NnueTable::default(),
     );
     let search_limit_reached = stats.limit_reached;
     limits.add(&stats);
@@ -779,6 +784,7 @@ mod tests {
             &mut stats,
             &MoveOrderingOptions::default(),
             SearchConfig::with_max_positions(20_000),
+            &mut NnueTable::default(),
         );
         assert!(!stats.limit_reached);
         assert_eq!(result, (0, u32::MAX));
@@ -808,6 +814,7 @@ mod tests {
             false,
             &mut stats,
             &MoveOrderingOptions::default(),
+            &mut NnueTable::default(),
         );
         assert_eq!(result, (0, u32::MAX));
     }
