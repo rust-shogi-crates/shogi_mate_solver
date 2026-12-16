@@ -21,6 +21,7 @@ struct FeatureWeight {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NnueScorer {
     deep_model: Option<parse::DeepModel>,
+    folded_output: Option<Box<FoldedOutput>>,
     deep_feature_weights: Option<Arc<ProjectedWeights>>,
     hidden_bias: [i32; HIDDEN_UNITS],
     feature_weights: Box<[FeatureWeight; MAX_FEATURE_WEIGHTS]>,
@@ -53,6 +54,7 @@ impl NnueScorer {
     fn empty() -> Self {
         Self {
             deep_model: None,
+            folded_output: None,
             deep_feature_weights: None,
             hidden_bias: [0, 0],
             feature_weights: Box::new([EMPTY_FEATURE_WEIGHT; MAX_FEATURE_WEIGHTS]),
@@ -73,6 +75,7 @@ impl NnueScorer {
         let deep_model = parse::parse_deep_model(text)?;
         let deep_feature_weights = project_feature_weights(&deep_model);
         Ok(Self {
+            folded_output: FoldedOutput::new(&deep_model).map(Box::new),
             deep_model: Some(deep_model),
             deep_feature_weights: Some(Arc::new(deep_feature_weights)),
             ..Self::empty()
@@ -103,7 +106,7 @@ impl NnueScorer {
 
     pub fn score_accumulator(&self, accumulator: &NnueAccumulator) -> i32 {
         if let Some(model) = &self.deep_model {
-            return score_deep_layer1(model, &accumulator.layer1);
+            return score_deep_layer1(model, self.folded_output.as_deref(), &accumulator.layer1);
         }
         score_fixture_hidden(
             accumulator.hidden,
@@ -127,7 +130,7 @@ impl NnueScorer {
             for &feature in added {
                 self.apply_deep_feature_delta(&mut layer1, feature, 1);
             }
-            return score_deep_layer1(model, &layer1);
+            return score_deep_layer1(model, self.folded_output.as_deref(), &layer1);
         }
 
         let mut hidden = accumulator.hidden;
@@ -198,8 +201,78 @@ impl NnueScorer {
     }
 }
 
-fn score_deep_layer1(model: &parse::DeepModel, layer1: &[i64]) -> i32 {
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FoldedOutput {
+    weights: Projection,
+    bias: i64,
+    max_input: i64,
+}
+
+impl FoldedOutput {
+    fn new(model: &parse::DeepModel) -> Option<Self> {
+        // Nonnegative W and b imply W * ReLU(x) + b >= 0, so the second
+        // ReLU is the identity and we can compose the two affine maps.
+        if model
+            .layer2_weights
+            .iter()
+            .chain(&model.layer2_bias)
+            .any(|&x| x < 0)
+        {
+            return None;
+        }
+        let (rows, _) = model.layer2_weights.as_chunks::<{ parse::DEEP_HIDDEN_1 }>();
+        let mut weights = [0i64; parse::DEEP_HIDDEN_1];
+        let mut bias = i64::from(model.output_bias);
+        let mut max_row_sum = 0;
+        for ((row, &b), &w) in rows
+            .iter()
+            .zip(&model.layer2_bias)
+            .zip(&model.output_weights)
+        {
+            let w = i64::from(w);
+            bias = bias.checked_add(i64::from(b) * w)?;
+            for (dst, &src) in weights.iter_mut().zip(row) {
+                *dst = dst.checked_add(i64::from(src) * w)?;
+            }
+            max_row_sum = max_row_sum.max(row.iter().map(|&v| i64::from(v)).sum::<i64>());
+        }
+
+        // Bound both evaluation orders, including partial sums, in i64.
+        let output_norm = model
+            .output_weights
+            .iter()
+            .map(|&w| i64::from(w).abs())
+            .sum::<i64>();
+        let max_hidden = (i64::MAX - i64::from(model.output_bias).abs()) / output_norm.max(1);
+        let max_bias = i64::from(*model.layer2_bias.iter().max()?);
+        if max_hidden < max_bias {
+            return None;
+        }
+        let max_input = (max_hidden - max_bias) / max_row_sum.max(1);
+        Some(Self {
+            weights,
+            bias,
+            max_input,
+        })
+    }
+}
+
+fn score_deep_layer1(
+    model: &parse::DeepModel,
+    folded: Option<&FoldedOutput>,
+    layer1: &[i64],
+) -> i32 {
     let activated: [i64; parse::DEEP_HIDDEN_1] = std::array::from_fn(|i| layer1[i].max(0));
+    if let Some(output) = folded {
+        if activated.iter().all(|&x| x <= output.max_input) {
+            let sum = activated
+                .iter()
+                .zip(&output.weights)
+                .map(|(&x, &w)| x * w)
+                .sum::<i64>();
+            return clamp_i64_to_i32((sum + output.bias) >> model.output_shift);
+        }
+    }
     let (rows, _) = model.layer2_weights.as_chunks::<{ parse::DEEP_HIDDEN_1 }>();
     let output = i64::from(model.output_bias)
         + rows
@@ -309,6 +382,38 @@ mod tests {
         ] {
             assert_eq!(scorer.score(&[FeatureId(id)]), base + delta);
         }
+    }
+
+    #[test]
+    fn folded_output_matches_both_layers() {
+        let mut model = parse::DeepModel::empty();
+        model.layer2_weights[1] = 3;
+        model.layer2_bias[0] = 7;
+        model.output_weights[0] = -5;
+        model.output_bias = 13;
+        model.output_shift = 2;
+        let folded = FoldedOutput::new(&model).unwrap();
+        let mut input = [0; parse::DEEP_HIDDEN_1];
+        input[0] = -4;
+        for value in [0, 11, folded.max_input, folded.max_input + 1] {
+            input[1] = value;
+            assert_eq!(
+                score_deep_layer1(&model, Some(&folded), &input),
+                score_deep_layer1(&model, None, &input),
+            );
+        }
+    }
+
+    #[test]
+    fn folding_rejects_negative_bias_and_overflowing_weights() {
+        let mut model = parse::DeepModel::empty();
+        model.layer2_bias[0] = -1;
+        assert!(FoldedOutput::new(&model).is_none());
+
+        model.layer2_bias.fill(0);
+        model.layer2_weights.fill(i32::MAX);
+        model.output_weights.fill(i32::MAX);
+        assert!(FoldedOutput::new(&model).is_none());
     }
 
     #[test]
