@@ -24,6 +24,8 @@ use serde_json::{Value as JsonValue, json};
 use shogi_core::{Move, PartialPosition, ToUsi};
 use shogi_usi_parser::FromUsi;
 
+mod paired;
+
 const TABLE_SIZE: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +152,7 @@ fn run() -> Result<(), ()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => run_benchmark(&args[1..]),
+        Some("paired") => paired::run(&args[1..]).map_err(|error| eprintln!("paired: {error}")),
         Some("compare") => compare_outputs(&args[1..]),
         _ => {
             print_usage();
@@ -160,6 +163,9 @@ fn run() -> Result<(), ()> {
 
 fn print_usage() {
     eprintln!("usage:");
+    eprintln!(
+        "  benchmark_harness paired <base-binary> <output-dir> [--pairs=N] [--base-model=PATH] <positions.jsonl>..."
+    );
     eprintln!(
         "  benchmark_harness run [--strict] [--verbose] [--max-positions=<n>] [--move-ordering=current|fixture|nnue-fixture|nnue-model] [--nnue-model=<path>] [--nnue-ordering-strength=<0..100>] [--nnue-reply-count-prior] [--revision=<label>] <positions.jsonl>..."
     );

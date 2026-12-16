@@ -36,6 +36,8 @@ cargo run --bin to_sfen https://www.shogi.or.jp/tsume_shogi/mynavi/201812145_1.h
 
 # benchmark_harness
 
+[ペア計測と結果の読み方](benchmark_harness/README.md)
+
 benchmark_harness は JSONL の局面リストを読み、df-pn と eval の結果を JSONL で標準出力に出す。
 
 入力は 1 行 1 オブジェクト:
