@@ -185,14 +185,32 @@ pub fn position_feature_delta(
 ) -> (Vec<FeatureId>, Vec<FeatureId>) {
     let mut child = position.clone();
     child.make_move(mv);
+    feature_delta_for_child(position, &child, mv, role)
+}
+
+pub(crate) fn feature_delta_for_child(
+    position: &PositionWrapper,
+    child: &PositionWrapper,
+    mv: Move,
+    role: FeatureRole,
+) -> (Vec<FeatureId>, Vec<FeatureId>) {
     let parent_inner = position.inner();
     let child_inner = child.inner();
-    let parent_king = role.defender_color(parent_inner.side_to_move());
-    let child_king = role.flip().defender_color(child_inner.side_to_move());
-    let parent_frame = Frame::new(parent_inner, parent_king);
-    let child_frame = Frame::new(child_inner, child_king);
-    let mut removed = Vec::new();
-    let mut added = Vec::new();
+    let defender = role.defender_color(parent_inner.side_to_move());
+    let parent_frame = Frame::new(parent_inner, defender);
+    let child_frame = Frame::new(child_inner, defender);
+    let parent_king = parent_inner.king_position(defender);
+    let child_king = child_inner.king_position(defender);
+    let full_board = parent_frame != child_frame || parent_king != child_king;
+    // Role, side to move, king, one hand piece, and the changed squares.
+    let squares = parent_inner.occupied_bitboard() | child_inner.occupied_bitboard();
+    let capacity = 4 + if full_board {
+        usize::from(squares.count())
+    } else {
+        2
+    };
+    let mut removed = Vec::with_capacity(capacity);
+    let mut added = Vec::with_capacity(capacity);
 
     push_changed(
         &mut removed,
@@ -211,15 +229,13 @@ pub fn position_feature_delta(
         )),
     );
 
+    let parent_king = parent_king.map(|k| parent_frame.square(k));
+    let child_king = child_king.map(|k| child_frame.square(k));
     push_changed(
         &mut removed,
         &mut added,
-        parent_inner
-            .king_position(parent_king)
-            .map(|k| king_square_feature(parent_frame.square(k))),
-        child_inner
-            .king_position(child_king)
-            .map(|k| king_square_feature(child_frame.square(k))),
+        parent_king.map(king_square_feature),
+        child_king.map(king_square_feature),
     );
     let mut compare_square = |square| {
         push_changed(
@@ -229,10 +245,8 @@ pub fn position_feature_delta(
             board_feature(child_inner, square, child_king, child_frame),
         );
     };
-    if parent_frame != child_frame
-        || parent_inner.king_position(parent_king) != child_inner.king_position(child_king)
-    {
-        for square in Square::all() {
+    if full_board {
+        for square in squares {
             compare_square(square);
         }
     } else {
@@ -270,18 +284,15 @@ pub fn position_feature_delta(
 fn board_feature(
     position: &shogi_core::PartialPosition,
     square: Square,
-    defender_king: Color,
+    king: Option<Square>,
     frame: Frame,
 ) -> Option<FeatureId> {
     let piece = position.piece_at(square)?;
     let (piece_kind, color) = piece.to_parts();
-    Some(match position.king_position(defender_king) {
-        Some(king) => board_relative_feature(
-            frame.color(color),
-            piece_kind,
-            frame.square(square),
-            frame.square(king),
-        ),
+    Some(match king {
+        Some(king) => {
+            board_relative_feature(frame.color(color), piece_kind, frame.square(square), king)
+        }
         None => board_absolute_feature(frame.color(color), piece_kind, frame.square(square)),
     })
 }

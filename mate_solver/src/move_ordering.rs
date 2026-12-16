@@ -3,7 +3,7 @@ use std::cell::OnceCell;
 use shogi_core::Move;
 
 use crate::{
-    features::{position_feature_delta, position_features, FeatureId, FeatureRole},
+    features::{feature_delta_for_child, position_features, FeatureId, FeatureRole},
     nnue::{NnueAccumulator, NnueScorer},
     position_wrapper::PositionWrapper,
     tt::{DfPnTable, NnueTable},
@@ -291,7 +291,7 @@ fn score_child_position(
             nnue.score(child.zobrist_hash(), role.flip(), || {
                 let accumulator = base_accumulator
                     .get_or_init(|| scorer.accumulator(&position_features(position, role)));
-                let (removed, added) = position_feature_delta(position, mv, role);
+                let (removed, added) = feature_delta_for_child(position, &child, mv, role);
                 scorer.score_accumulator_delta(accumulator, &removed, &added)
             })
         }
