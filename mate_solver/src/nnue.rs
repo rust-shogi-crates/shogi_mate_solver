@@ -199,36 +199,23 @@ impl NnueScorer {
 }
 
 fn score_deep_layer1(model: &parse::DeepModel, layer1: &[i64]) -> i32 {
-    let activated: Vec<_> = layer1.iter().map(|value| (*value).max(0)).collect();
-    let hidden1 = dense_relu(
-        &activated,
-        &model.layer2_weights,
-        &model.layer2_bias,
-        parse::DEEP_HIDDEN_1,
-    );
+    let activated: [i64; parse::DEEP_HIDDEN_1] = std::array::from_fn(|i| layer1[i].max(0));
+    let (rows, _) = model.layer2_weights.as_chunks::<{ parse::DEEP_HIDDEN_1 }>();
     let output = i64::from(model.output_bias)
-        + hidden1
+        + rows
             .iter()
+            .zip(&model.layer2_bias)
             .zip(&model.output_weights)
-            .map(|(value, weight)| value * i64::from(*weight))
+            .map(|((row, &bias), &weight)| {
+                let sum = activated
+                    .iter()
+                    .zip(row)
+                    .map(|(&value, &w)| value * i64::from(w))
+                    .sum::<i64>();
+                (sum + i64::from(bias)).max(0) * i64::from(weight)
+            })
             .sum::<i64>();
     clamp_i64_to_i32(output >> model.output_shift)
-}
-
-fn dense_relu(input: &[i64], weights: &[i32], bias: &[i32], input_width: usize) -> Vec<i64> {
-    bias.iter()
-        .enumerate()
-        .map(|(row, bias)| {
-            let start = row * input_width;
-            let sum = i64::from(*bias)
-                + input
-                    .iter()
-                    .zip(&weights[start..start + input_width])
-                    .map(|(value, weight)| *value * i64::from(*weight))
-                    .sum::<i64>();
-            sum.max(0)
-        })
-        .collect()
 }
 
 // All current board and hand IDs fit in 15 bits. Models can also contain
