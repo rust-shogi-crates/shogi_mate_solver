@@ -319,7 +319,7 @@ fn solve_myself(
     position_stats: &mut PositionStats,
 ) -> Result<Option<Vec<Move>>, String> {
     let size = 1 << 18;
-    let mut nnue = NnueTable::default();
+    let mut nnue = NnueTable::new(size);
 
     let mut df_pn = DfPnTable::new(size);
 

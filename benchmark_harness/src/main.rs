@@ -182,7 +182,7 @@ fn run_benchmark(args: &[String]) -> Result<(), ()> {
     let mut nnue_model_path = None;
     let mut nnue_strength = None;
     let mut reply_count_prior = false;
-    let mut nnue_cache_size = 1usize << 16;
+    let mut nnue_cache_size = TABLE_SIZE;
     let mut max_positions = None;
     let mut inputs = Vec::new();
 
