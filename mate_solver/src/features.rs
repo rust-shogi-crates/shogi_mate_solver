@@ -130,34 +130,30 @@ impl Frame {
 }
 
 pub fn position_features(position: &PositionWrapper, role: FeatureRole) -> Vec<FeatureId> {
+    let mut features = unsorted_position_features(position, role);
+    features.sort_unstable();
+    features
+}
+
+pub(crate) fn unsorted_position_features(
+    position: &PositionWrapper,
+    role: FeatureRole,
+) -> Vec<FeatureId> {
     let inner = position.inner();
-    let mut features = Vec::new();
+    let occupied = inner.occupied_bitboard();
+    let mut features =
+        Vec::with_capacity(3 + usize::from(occupied.count()) + 2 * Hand::NUM_HAND_PIECES);
 
     features.push(role_feature(role));
     let defender = role.defender_color(inner.side_to_move());
     let frame = Frame::new(inner, defender);
     features.push(side_to_move_feature(frame.color(inner.side_to_move())));
 
-    let king = inner.king_position(defender);
+    let king = inner.king_position(defender).map(|sq| frame.square(sq));
     if let Some(king) = king {
-        features.push(king_square_feature(frame.square(king)));
+        features.push(king_square_feature(king));
     }
-    for square in Square::all() {
-        if let Some(piece) = inner.piece_at(square) {
-            let (piece_kind, color) = piece.to_parts();
-            features.push(match king {
-                Some(king) => board_relative_feature(
-                    frame.color(color),
-                    piece_kind,
-                    frame.square(square),
-                    frame.square(king),
-                ),
-                None => {
-                    board_absolute_feature(frame.color(color), piece_kind, frame.square(square))
-                }
-            });
-        }
-    }
+    features.extend(occupied.filter_map(|sq| board_feature(inner, sq, king, frame)));
 
     for color in Color::all() {
         let hand = inner.hand_of_a_player(color);
@@ -169,7 +165,6 @@ pub fn position_features(position: &PositionWrapper, role: FeatureRole) -> Vec<F
         }
     }
 
-    features.sort_unstable();
     features
 }
 

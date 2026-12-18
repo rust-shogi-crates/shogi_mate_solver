@@ -3,7 +3,10 @@ use std::cell::OnceCell;
 use shogi_core::Move;
 
 use crate::{
-    features::{feature_delta_for_child, position_features, FeatureId, FeatureRole},
+    features::{
+        feature_delta_for_child, position_features, unsorted_position_features, FeatureId,
+        FeatureRole,
+    },
     nnue::{NnueAccumulator, NnueScorer},
     position_wrapper::PositionWrapper,
     tt::{DfPnTable, NnueTable},
@@ -289,6 +292,13 @@ fn score_child_position(
             let mut child = position.clone();
             child.make_move(mv);
             nnue.score(child.zobrist_hash(), role.flip(), || {
+                // Moving the defending king changes the reference square of every board feature.
+                let side = position.inner().side_to_move();
+                if role == FeatureRole::Defender
+                    && child.inner().king_position(side) == Some(mv.to())
+                {
+                    return scorer.score(&unsorted_position_features(&child, role.flip()));
+                }
                 let accumulator = base_accumulator
                     .get_or_init(|| scorer.accumulator(&position_features(position, role)));
                 let (removed, added) = feature_delta_for_child(position, &child, mv, role);
@@ -429,6 +439,38 @@ mod tests {
             MoveOrderingMode::nnue_model_with_strength(100),
             Ok(MoveOrderingMode::NnueModel)
         );
+    }
+
+    #[test]
+    fn defending_king_move_skips_parent_accumulator() {
+        let position = PositionWrapper::new(PartialPosition::startpos());
+        let mv = Move::Normal {
+            from: Square::SQ_5I,
+            to: Square::SQ_5H,
+            promote: false,
+        };
+        let mut child = position.clone();
+        child.make_move(mv);
+        // The black king on 5h is normalized to a white king on 5b.
+        let mut model = crate::nnue::parse::DeepModel::empty();
+        model.input_weights.insert(
+            100 + Square::SQ_5B.array_index() as u32,
+            vec![1; crate::nnue::parse::DEEP_INPUTS],
+        );
+        let scorer = NnueScorer::from_model(&model.to_text()).unwrap();
+        let expected = scorer.score(&position_features(&child, FeatureRole::Attacker));
+        assert!(expected > scorer.score(&[]));
+        let parent = OnceCell::new();
+        let score = score_child_position(
+            &MoveOrderingScorer::Nnue(scorer),
+            &parent,
+            &position,
+            mv,
+            FeatureRole::Defender,
+            &mut NnueTable::new(16),
+        );
+        assert_eq!(score, expected);
+        assert!(parent.get().is_none());
     }
 
     #[test]
