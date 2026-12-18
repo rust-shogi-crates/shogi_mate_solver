@@ -167,9 +167,9 @@ pub fn order_df_pn_moves(
         .copied()
         .enumerate()
         .map(|(index, mv)| {
+            let mut child = position.clone();
+            child.make_move(mv);
             let primary = if options.mode.reply_count_prior() {
-                let mut child = position.clone();
-                child.make_move(mv);
                 legal_reply_count(&child, role)
             } else if matches!(
                 options.mode,
@@ -182,7 +182,15 @@ pub fn order_df_pn_moves(
             let score = if strength == 0 {
                 0
             } else {
-                score_child_position(&options.scorer, &base_accumulator, position, mv, role, nnue)
+                score_child_position(
+                    &options.scorer,
+                    &base_accumulator,
+                    position,
+                    &child,
+                    mv,
+                    role,
+                    nnue,
+                )
             };
             (primary, score_order_key(score, role), index, mv)
         })
@@ -247,6 +255,7 @@ pub fn order_eval_moves_with_role(
                             &options.scorer,
                             &base_accumulator,
                             position,
+                            &cp,
                             mv,
                             role,
                             nnue,
@@ -275,26 +284,19 @@ fn score_child_position(
     scorer: &MoveOrderingScorer,
     base_accumulator: &OnceCell<NnueAccumulator>,
     position: &PositionWrapper,
+    child: &PositionWrapper,
     mv: Move,
     role: FeatureRole,
     nnue: &mut NnueTable,
 ) -> i32 {
     match scorer {
-        MoveOrderingScorer::Fixture(scorer) => {
-            let mut child = position.clone();
-            child.make_move(mv);
-            scorer.score(&position_features(&child, role.flip()))
-        }
-        MoveOrderingScorer::Nnue(scorer) => {
-            let mut child = position.clone();
-            child.make_move(mv);
-            nnue.score(child.zobrist_hash(), role.flip(), || {
-                let accumulator = base_accumulator
-                    .get_or_init(|| scorer.accumulator(&position_features(position, role)));
-                let (removed, added) = feature_delta_for_child(position, &child, mv, role);
-                scorer.score_accumulator_delta(accumulator, &removed, &added)
-            })
-        }
+        MoveOrderingScorer::Fixture(scorer) => scorer.score(&position_features(child, role.flip())),
+        MoveOrderingScorer::Nnue(scorer) => nnue.score(child.zobrist_hash(), role.flip(), || {
+            let accumulator = base_accumulator
+                .get_or_init(|| scorer.accumulator(&position_features(position, role)));
+            let (removed, added) = feature_delta_for_child(position, child, mv, role);
+            scorer.score_accumulator_delta(accumulator, &removed, &added)
+        }),
     }
 }
 
@@ -489,6 +491,7 @@ mod tests {
                         &options.scorer,
                         &accumulator,
                         &position,
+                        &first_child,
                         moves[0],
                         role,
                         &mut nnue,
@@ -502,6 +505,7 @@ mod tests {
                         &options.scorer,
                         &hit_accumulator,
                         &position,
+                        &first_child,
                         moves[0],
                         role,
                         &mut nnue,
@@ -515,6 +519,7 @@ mod tests {
                             &options.scorer,
                             &OnceCell::new(),
                             &position,
+                            &first_child,
                             moves[0],
                             role.flip(),
                             &mut nnue,
